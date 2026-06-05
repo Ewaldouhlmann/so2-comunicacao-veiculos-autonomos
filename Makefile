@@ -30,7 +30,7 @@ IMAGE        := $(QEMU_DIR)/Image
 ROOTFS_DIR   := $(QEMU_DIR)/tmp/rootfs_so2
 TESTS_CONFIG_DIR := test/communication/tests.csv
 MCAST        := 230.0.0.1:1234
-NUM_VMS      ?= 5
+NUM_VMS      ?= 24
 NUM_MSGS     ?= 100
 TEST_DURATION?= 60
 LOGS_DIR     := logs
@@ -191,7 +191,7 @@ test-full: pack-full
 			> $(LOGS_DIR)/full_vm$$i.log 2>&1 & \
 	done
 	@echo ">>> VMs iniciadas. Aguardando mensagens... ($(TEST_DURATION)s)"
-	@sleep 5
+	@sleep 60
 	@$(MAKE) kill
 	@sleep 2
 	@$(MAKE) _print-full
@@ -204,7 +204,7 @@ _print-full:
 		echo ""; \
 		echo "--- VM$$i ---"; \
 		if [ -f $(LOGS_DIR)/full_vm$$i.log ]; then \
-			grep -aE "KernelModule|QuadrantTest|SpatialSync|Latencia de" \
+			grep -aE "KernelModule|QuadrantTest|SpatialSync|Latencia de|RSU VM|Veiculo VM|HELLO|RSP de RSU" \
 				$(LOGS_DIR)/full_vm$$i.log | head -30 || echo "  sem dados"; \
 		else \
 			echo "  log nao encontrado"; \

@@ -64,17 +64,34 @@ static struct proc_dir_entry *g_proc_entry;
  * Tabela indexada por (vm_id - 1), mod 16.
  * Sem rand()/srand() — proibido no kernel.
  */
-static const s32 INIT_X[16] = {
-     200, -200,  200, -200,
-     500, -500,  500, -500,
-     300, -300,  300, -300,
-     700, -700,  700, -700,
+/*
+ * Posições iniciais para 24 VMs: 4 RSUs + 5 veículos por quadrante
+ *
+ * Layout (vm_id 1-based, índice = vm_id - 1):
+ *   VM 1        = RSU Q11 ( x>0, y>0 )   pos: ( 500,  500)
+ *   VM 2        = RSU Q01 ( x<0, y>0 )   pos: (-500,  500)
+ *   VM 3        = RSU Q10 ( x>0, y<0 )   pos: ( 500, -500)
+ *   VM 4        = RSU Q00 ( x<0, y<0 )   pos: (-500, -500)
+ *   VMs  5- 9   = Veículos Q11
+ *   VMs 10-14   = Veículos Q01
+ *   VMs 15-19   = Veículos Q10
+ *   VMs 20-24   = Veículos Q00
+ */
+static const s32 INIT_X[24] = {
+      500,  -500,   500,  -500,   /* VMs  1- 4: RSUs                */
+      100,   200,   400,   300,   /* VMs  5- 8: Veículos Q11 (x>0)  */
+      150,  -100,  -200,  -400,   /* VMs  9-12: Veiculo Q11 + Q01   */
+     -300,  -150,   100,   200,   /* VMs 13-16: Veículos Q01 + Q10  */
+      400,   300,   150,  -100,   /* VMs 17-20: Veículos Q10 + Q00  */
+     -200,  -400,  -300,  -150,   /* VMs 21-24: Veículos Q00 (x<0)  */
 };
-static const s32 INIT_Y[16] = {
-     200,  200, -200, -200,
-     100,  100, -100, -100,
-     400,  400, -400, -400,
-     700,  700, -700, -700,
+static const s32 INIT_Y[24] = {
+      500,   500,  -500,  -500,   /* VMs  1- 4: RSUs                */
+      100,   300,   150,   400,   /* VMs  5- 8: Veículos Q11 (y>0)  */
+      250,   100,   300,   150,   /* VMs  9-12: Veiculo Q11 + Q01   */
+      400,   250,  -100,  -300,   /* VMs 13-16: Veículos Q01 + Q10  */
+     -150,  -400,  -250,  -100,   /* VMs 17-20: Veículos Q10 + Q00  */
+     -300,  -150,  -400,  -250,   /* VMs 21-24: Veículos Q00 (y<0)  */
 };
 
 /* ── Cálculo de dx/dy ────────────────────────────────────────────────── */
@@ -157,12 +174,12 @@ static int __init so2_location_init(void)
 {
     int idx;
 
-    if (vm_id < 1 || vm_id > 16) {
-        pr_err("so2_location: vm_id inválido (%d). Use 1..16.\n", vm_id);
+    if (vm_id < 1 || vm_id > 24) {
+        pr_err("so2_location: vm_id inválido (%d). Use 1..24.\n", vm_id);
         return -EINVAL;
     }
 
-    idx  = (vm_id - 1) % 16;
+    idx  = (vm_id - 1) % 24;
     g_x  = INIT_X[idx];
     g_y  = INIT_Y[idx];
     g_jiffies_last = get_jiffies_64();

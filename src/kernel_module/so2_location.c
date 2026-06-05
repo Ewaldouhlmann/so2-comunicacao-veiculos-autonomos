@@ -185,7 +185,7 @@ static int __init so2_location_init(void)
 
 static void __exit so2_location_exit(void)
 {
-    del_timer_sync(&g_timer);
+    timer_delete_sync(&g_timer);
     proc_remove(g_proc_entry);
     pr_info("so2_location: VM%d descarregado — último ciclo x=%d y=%d\n",
             vm_id, g_x, g_y);

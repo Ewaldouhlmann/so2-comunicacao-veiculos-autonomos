@@ -1,0 +1,8 @@
+vm_id,component_name,port,num_messages,dst_vm,dst_port,msg_count,delay_ms
+1,sensor,5001,200,2,5002,100,1
+1,powertrain,5003,200,3,5002,80,1
+2,ecu,5002,200,1,5001,0,0
+2,gateway,5000,200,1,5001,0,0
+3,ecu,5002,200,1,5001,0,0
+4,sensor,5001,200,5,5002,90,1
+5,ecu,5002,200,4,5001,0,0

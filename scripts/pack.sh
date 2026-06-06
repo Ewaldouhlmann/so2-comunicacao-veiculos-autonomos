@@ -63,12 +63,13 @@ sleep 1
 # Deriva vm_id do MAC de eth0 (byte 4, em decimal)
 MAC=\$(cat /sys/class/net/eth0/address 2>/dev/null || echo "00:00:00:00:01:00")
 VM_ID=\$(printf "%d" 0x\$(echo "\$MAC" | cut -d: -f5))
-[ "\$VM_ID" -lt 1 ] || [ "\$VM_ID" -gt 16 ] && VM_ID=1
+[ "\$VM_ID" -lt 1 ] || [ "\$VM_ID" -gt 24 ] && VM_ID=1
 
 # Carrega módulo de kernel com o vm_id desta VM
 if [ -f /lib/modules/so2_location.ko ]; then
-    insmod /lib/modules/so2_location.ko vm_id=\$VM_ID
-    echo "[VM\$VM_ID] Módulo carregado: \$(cat /proc/so2_location)"
+    insmod /lib/modules/so2_location.ko vm_id=\$VM_ID && \
+        echo "[VM\$VM_ID] Módulo carregado: \$(cat /proc/so2_location)" || \
+        echo "[VM\$VM_ID] ERRO: insmod falhou (vermagic mismatch?) — posição será 0,0"
 else
     echo "[VM\$VM_ID] AVISO: so2_location.ko ausente — posição será 0,0"
 fi
@@ -79,6 +80,14 @@ poweroff -f
 EOF
 
 chmod +x "$ROOTFS_ABS/so2_start.sh"
+
+# ── Sobrescreve /init para chamar so2_start.sh ──────────────────────────
+# O /init original faz exec /bin/sh — nunca chamaria o so2_start.sh.
+cat > "$ROOTFS_ABS/init" << 'ENDINIT'
+#!/bin/sh
+exec /so2_start.sh
+ENDINIT
+chmod +x "$ROOTFS_ABS/init"
 
 cd "$ROOTFS_ABS" && find . | cpio -o -H newc > "$TMP_OUTPUT"
 mv "$TMP_OUTPUT" "$OUTPUT_ABS"

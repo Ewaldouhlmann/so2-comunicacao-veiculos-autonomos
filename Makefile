@@ -191,7 +191,7 @@ test-full: pack-full
 			> $(LOGS_DIR)/full_vm$$i.log 2>&1 & \
 	done
 	@echo ">>> VMs iniciadas. Aguardando mensagens... ($(TEST_DURATION)s)"
-	@sleep 60
+	@sleep $(TEST_DURATION)
 	@$(MAKE) kill
 	@sleep 2
 	@$(MAKE) _print-full
@@ -204,7 +204,7 @@ _print-full:
 		echo ""; \
 		echo "--- VM$$i ---"; \
 		if [ -f $(LOGS_DIR)/full_vm$$i.log ]; then \
-			grep -aE "KernelModule|QuadrantTest|SpatialSync|Latencia de|RSU VM|Veiculo VM|HELLO|RSP de RSU" \
+			grep -aE "KernelModule|QuadrantTest|SpatialSync|Latencia de" \
 				$(LOGS_DIR)/full_vm$$i.log | head -30 || echo "  sem dados"; \
 		else \
 			echo "  log nao encontrado"; \

@@ -1,7 +1,7 @@
 #pragma once
-#include "ethernet.h"
-#include "clock_manager.h"
-#include "spatial_utils.h"
+#include "../network/ethernet.h"
+#include "../time/clock_manager.h"
+#include "../../app/spatial.h"
 #include <cstdint>
 
 

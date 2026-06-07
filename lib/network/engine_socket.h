@@ -1,6 +1,6 @@
 #pragma once
 #include "ethernet.h"
-#include "buffer.h"
+#include "../core/buffer.h"
 #include <string>
 #include <semaphore.h>
 

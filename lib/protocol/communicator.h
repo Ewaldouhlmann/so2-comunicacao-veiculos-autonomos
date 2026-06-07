@@ -2,8 +2,8 @@
 
 #include "protocol.h"
 #include "message.h"
-#include "spatial_utils.h"
-#include "observer.h"
+#include "../../app/spatial.h"
+#include "../core/observer.h"
 
 // ── Communicator ──────────────────────────────────────────────────────────────
 // Camada de transporte.

@@ -1,4 +1,4 @@
-#include "message.h"
+#include "../lib/protocol/message.h"
 #include <cstring>
 
 Message::Message(const void * data, unsigned int size)

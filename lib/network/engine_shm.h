@@ -1,7 +1,7 @@
 #pragma once
 #include "ethernet.h"
 #include "shm_layout.h"
-#include "buffer.h"
+#include "../core/buffer.h"
 #include <sys/shm.h>
 #include <sys/sem.h>
 #include <string>

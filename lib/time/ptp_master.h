@@ -2,8 +2,8 @@
 
 #include "clock_manager.h"
 #include "ptp_defs.h"
-#include "buffer.h"
-#include "ethernet.h"
+#include "../core/buffer.h"
+#include "../network/ethernet.h"
 #include <thread>
 #include <atomic>
 #include <mutex>

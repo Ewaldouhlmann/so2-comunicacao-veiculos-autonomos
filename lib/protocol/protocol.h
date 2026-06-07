@@ -1,12 +1,12 @@
 #pragma once
 
-#include "nic.h"
-#include "buffer.h"
-#include "observer.h"
-#include "ptp_defs.h"
-#include "ptp_master.h"
-#include "ptp_slave.h"
-#include "spatial_utils.h"
+#include "../network/nic.h"
+#include "../core/buffer.h"
+#include "../core/observer.h"
+#include "../time/ptp_defs.h"
+#include "../time/ptp_master.h"
+#include "../time/ptp_slave.h"
+#include "../../app/spatial.h"
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -70,10 +70,6 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
         if (!data || size == 0 || size > MAX_PAYLOAD) return -1;
 
         Origin origin = _make_origin();
-        printf("[Protocol::send VM%d] origin mac=%d x=%d y=%d\n",
-            (int)address().bytes[4],
-            (int)origin.mac[4], origin.x, origin.y);
-        fflush(stdout);
         
         // Caso externo: El destino está en otra VM y soy el gateway hago forwarding a red
         if (_nic_ext && !_is_local(dst_mac)) {
@@ -89,9 +85,6 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
             return _nic_ext->send(buf);
 
         } else { // Caso interno: El destino está en la misma VM o no soy gateway, envío a la SHM
-            printf("Protocol::send: sending to SHM dst=%02X:%02X:%02X:%02X:%02X:%02X\n",
-                   dst_mac.bytes[0], dst_mac.bytes[1], dst_mac.bytes[2],
-                   dst_mac.bytes[3], dst_mac.bytes[4], dst_mac.bytes[5]);
             Buffer_t * buf = _nic_int->alloc(dst_mac, Ethernet::address(), ETHERTYPE, static_cast<unsigned int>(HEADER_SIZE + size));
             if (!buf) return -1;
             
@@ -123,9 +116,6 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
         unsigned int copy_n    = (size < data_size) ? size : data_size;
         
         if (origin) {
-            printf("[Protocol::unmarshal] origin mac=%d x=%d y=%d\n",
-                (int)origin->mac[4], origin->x, origin->y);
-            fflush(stdout);
         }
 
         memcpy(data, reinterpret_cast<const uint8_t *>(f.payload()) + HEADER_SIZE, copy_n);
@@ -153,7 +143,7 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
         Origin o{};
         memcpy(o.mac, address().bytes, 6);
         int32_t x = 0, y = 0;
-        LocationManager::read(address().bytes[4], &x, &y);
+        LocationManager::read(&x, &y);
         o.x = x;
         o.y = y;
         return o;
@@ -184,12 +174,10 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
     void _initialize_ptp() {
         _is_master = _should_be_master(_nic_int->address());
         if (_is_master) {
-            printf("[Protocol] This node is PTP MASTER\n");
             _ptp_master = new PTPMaster<Protocol<NIC_Ext, NIC_Int>>(this);
             _ptp_master->start();
         }
         else {
-            printf("[Protocol] This node is PTP SLAVE\n");
             _ptp_slave  = new PTPSlave<Protocol<NIC_Ext, NIC_Int>>(this);
             _ptp_slave->start();
         }
@@ -233,12 +221,7 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
                     Address dst_phs_mac = (f.dst() == Address::BROADCAST())
                             ? Address::BROADCAST()
                             : Address{0, 0, 0, 0, f.dst().bytes[4], 0};
-                    // printf("Protocol::update: Forwarding from SHM to Socket: dst=%02X:%02X:%02X:%02X:%02X:%02X src=%02X:%02X:%02X:%02X:%02X:%02X proto=0x%04X payload_size=%u\n",
-                    //        f.dst().bytes[0], f.dst().bytes[1], f.dst().bytes[2],
-                    //        f.dst().bytes[3], f.dst().bytes[4], f.dst().bytes[5],
-                    //        f.src().bytes[0], f.src().bytes[1], f.src().bytes[2],
-                    //        f.src().bytes[3], f.src().bytes[4], f.src().bytes[5],
-                    //        etype, f.size());
+                    //
                     auto * ext_buf = _nic_ext->alloc(dst_phs_mac, f.src(), etype, f.size());
                     if (ext_buf) {
                         // Copiamos los datos del buffer SHM al buffer del Socket
@@ -254,12 +237,7 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
                             ? Address::BROADCAST()
                             : Address{0x02, 0, 0, 0, f.dst().bytes[4], (uint8_t)(hdr->dst_port % 256)};
 
-                    // printf("Protocol::update: Forwarding from Socket to SHM: dst=%02X:%02X:%02X:%02X:%02X:%02X src=%02X:%02X:%02X:%02X:%02X:%02X proto=0x%04X payload_size=%u\n",
-                    //        f.dst().bytes[0], f.dst().bytes[1], f.dst().bytes[2],
-                    //        f.dst().bytes[3], f.dst().bytes[4], f.dst().bytes[5],
-                    //        f.src().bytes[0], f.src().bytes[1], f.src().bytes[2],
-                    //        f.src().bytes[3], f.src().bytes[4], f.src().bytes[5],
-                    //        etype, f.size());
+                    //
                     auto * int_buf = _nic_int->alloc(dst_virt_mac, f.src(), etype, f.size());
                     if (int_buf) {
                         std::memcpy(int_buf->data().payload(), f.payload(), f.size());

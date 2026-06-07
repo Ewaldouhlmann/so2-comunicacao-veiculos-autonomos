@@ -1,9 +1,9 @@
 #pragma once
 
 #include "ethernet.h"
-#include "buffer.h"
-#include "observer.h"
-#include "traits.h"
+#include "../core/buffer.h"
+#include "../core/observer.h"
+#include "../core/traits.h"
 
 struct Statistics {
     unsigned int tx_packets = 0;

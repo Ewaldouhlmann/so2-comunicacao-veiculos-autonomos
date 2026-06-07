@@ -1,1 +1,1 @@
-#include "nic.h"
+#include "../lib/network/nic.h"

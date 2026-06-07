@@ -22,7 +22,7 @@ TESTS_ABS="$CURDIR/$TESTS_CONFIG"
 TMP_OUTPUT="/tmp/initramfs_output_$$.cpio"
 
 # Caminho do módulo de kernel compilado
-MODULE_KO="$CURDIR/src/kernel_module/so2_location.ko"
+MODULE_KO="$CURDIR/kernel/so2_location.ko"
 
 echo ">>> empacotando initramfs mode=$MODE msgs=$NUM_MSGS num_vms=$NUM_VMS..."
 

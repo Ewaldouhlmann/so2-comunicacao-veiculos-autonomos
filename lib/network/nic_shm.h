@@ -1,8 +1,8 @@
 #pragma once
 
 #include "nic.h"
-#include "location_manager.h"
-#include "spatial_utils.h"
+#include "../../app/spatial.h"
+#include "../../app/spatial.h"
 #include <thread>
 #include <atomic>
 
@@ -84,7 +84,7 @@ private:
                 // Obtém posição local
                 int vm_id = (int)Ethernet::address().bytes[4];
                 int32_t self_x = 0, self_y = 0;
-                if (LocationManager::read(vm_id, &self_x, &self_y)) {
+                if (LocationManager::read(&self_x, &self_y)) {
                     Origin self{};
                     self.x = self_x;
                     self.y = self_y;
@@ -92,7 +92,7 @@ private:
                     
                     // Verifica quadrante
                     Quadrant q_sender = quadrant_of(self, *origin_ptr);
-                    Quadrant q_self   = Q11;  // Por padrão, aceita NE (pode expandir para aceitar múltiplos)
+                    Quadrant q_self   = QD11;  // Por padrão, aceita NE (pode expandir para aceitar múltiplos)
                     
                     // Se o sender NÃO é do quadrante esperado, descarta
                     if (q_sender != q_self) {

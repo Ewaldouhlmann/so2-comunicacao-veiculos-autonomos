@@ -5,6 +5,7 @@ build/
 *.a
 
 app
+app_bin
 app_local
 app_riscv
 
@@ -28,9 +29,8 @@ arquivos-qemu/linux-*/
 arquivos-qemu/*.tar.xz
 
 # =====================================================
-# Kernel compilado
+# Kernel compilado (gerado pelo build — não commitar)
 # =====================================================
-arquivos-qemu/Image
 arquivos-qemu/bzImage
 arquivos-qemu/vmlinuz*
 Image
@@ -38,9 +38,12 @@ bzImage
 vmlinuz*
 
 # =====================================================
-# Initramfs
+# Initramfs gerados pelo pack (não commitar)
 # =====================================================
-arquivos-qemu/*.cpio
+arquivos-qemu/initramfs_custom.cpio
+arquivos-qemu/initramfs_ptp.cpio
+arquivos-qemu/initramfs_lat.cpio
+arquivos-qemu/initramfs_full.cpio
 *.cpio
 
 # =====================================================
@@ -97,3 +100,9 @@ __pycache__/
 # =====================================================
 .DS_Store
 Thumbs.db
+
+# =====================================================
+# Exceções — arquivos do professor que DEVEM ser commitados
+# =====================================================
+!arquivos-qemu/Image
+!arquivos-qemu/initramfs.cpio

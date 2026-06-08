@@ -72,37 +72,7 @@ private:
 
         if (dst != Address::BROADCAST() && dst != Ethernet::address() && !_is_gateway) return;
         
-        // Filtro de quadrante: verifica se o sender está no mesmo quadrante
-        // Extrai Origin do payload (Protocol::ProtocolHeader)
-        if (n >= 26 && !_is_gateway) {  // ProtocolHeader.size = 26
-            const uint8_t * payload = temporary_frame.payload();
-            const uint64_t * ts_ptr = reinterpret_cast<const uint64_t *>(payload + 4);  // skip ports (2+2)
-            const Origin * origin_ptr = reinterpret_cast<const Origin *>(payload + 12);  // skip ports (4) + timestamp (8)
-            
-            if (origin_ptr) {
-                // Obtém posição local
-                int vm_id = (int)Ethernet::address().bytes[4];
-                int32_t self_x = 0, self_y = 0;
-                if (LocationManager::read(&self_x, &self_y)) {
-                    Origin self{};
-                    self.x = self_x;
-                    self.y = self_y;
-                    memcpy(self.mac, Ethernet::address().bytes, 6);
-                    
-                    // Verifica quadrante
-                    Quadrant q_sender = quadrant_of(self, *origin_ptr);
-                    Quadrant q_self   = QD11;  // Por padrão, aceita NE (pode expandir para aceitar múltiplos)
-                    
-                    // Se o sender NÃO é do quadrante esperado, descarta
-                    if (q_sender != q_self) {
-                        // printf("[NIC_Shm] DESCARTADO: sender VM%d em quadrante %s (esperado NE)\n",
-                        //        origin_ptr->mac[4], quadrant_name(q_sender));
-                        return;  // Descarta a mensagem
-                    }
-                }
-            }
-        }
-        
+
         // printf("NIC_Shm::_handle_rx: dst=%02X:%02X:%02X:%02X:%02X:%02X src=%02X:%02X:%02X:%02X:%02X:%02X proto=0x%04X payload_size=%d\n",
         //        dst.bytes[0], dst.bytes[1], dst.bytes[2],
         //        dst.bytes[3], dst.bytes[4], dst.bytes[5],

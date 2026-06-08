@@ -22,6 +22,7 @@ static const char* quadrant_name(Quadrant q) {
         default:   return "??";
     }
 }
+
 static Quadrant quadrant_of(const Origin& self, const Origin& other) {
     int32_t dx = other.x - self.x, dy = other.y - self.y;
     if (dx >= 0 && dy >= 0) return QD11;
@@ -29,6 +30,14 @@ static Quadrant quadrant_of(const Origin& self, const Origin& other) {
     if (dx >= 0 && dy <  0) return QD10;
     return QD00;
 }
+
+static Quadrant get_quadrant(const Origin& o) {
+    if (o.x >= 0 && o.y >= 0) return QD11;
+    if (o.x <  0 && o.y >= 0) return QD01;
+    if (o.x >= 0 && o.y <  0) return QD10; 
+    return QD00;  
+}
+
 static double distance_of(const Origin& a, const Origin& b) {
     double dx = b.x-a.x, dy = b.y-a.y;
     return std::sqrt(dx*dx+dy*dy);

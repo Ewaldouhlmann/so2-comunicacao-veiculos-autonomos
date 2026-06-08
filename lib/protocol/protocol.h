@@ -4,9 +4,11 @@
 #include "../core/buffer.h"
 #include "../core/observer.h"
 #include "../time/ptp_defs.h"
+#include "../../app/spatial.h"
 #include "../time/ptp_master.h"
 #include "../time/ptp_slave.h"
-#include "../../app/spatial.h"
+
+
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -75,7 +77,7 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
     {
         if (!data || size == 0 || size > MAX_PAYLOAD) return -1;
 
-        Origin origin = _make_origin();
+        Origin origin = _nic_ext->get_origin();
         
         // Caso externo: El destino está en otra VM y soy el gateway hago forwarding a red
         if (_nic_ext && !_is_local(dst_mac)) {
@@ -147,16 +149,6 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
     }
     
     private:
-
-    Origin _make_origin() const {
-        Origin o{};
-        memcpy(o.mac, address().bytes, 6);
-        int32_t x = 0, y = 0;
-        LocationManager::read(&x, &y);
-        o.x = x;
-        o.y = y;
-        return o;
-    }
 
     bool _is_local(const Address & dst) {
         if (_nic_int) {

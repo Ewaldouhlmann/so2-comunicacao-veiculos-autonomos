@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nic.h"
+#include "../../app/spatial.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
@@ -94,6 +95,18 @@ public:
         return EngineT::mac(); 
     }
 
+    Origin get_origin() const {
+        Origin o{};
+        int32_t x = 0, y = 0;
+        if(LocationManager::read(&x, &y)) {
+            o.x = x;
+            o.y = y;
+            memcpy(o.mac, Ethernet::address().bytes, 6);
+        }
+        return o;
+
+    }
+
 protected:
     Buffer_t * get_free_buffer() override {
         return EngineT::get_free_buffer();
@@ -138,6 +151,33 @@ private:
 
             _statistics.rx_packets++;
             _statistics.rx_bytes += n;
+
+            // Filtro de quadrante: verifica se o sender está no mesmo quadrante
+            // Extrai Origin do payload (Protocol::ProtocolHeader)
+            if (n >= 26) {  // ProtocolHeader.size = 26
+                const uint8_t * payload = buf->data().payload();
+                const uint64_t * ts_ptr = reinterpret_cast<const uint64_t *>(payload + 4);  // skip ports (2+2)
+                const Origin * origin_ptr = reinterpret_cast<const Origin *>(payload + 12);  // skip ports (4) + timestamp (8)
+                
+                if (origin_ptr) {
+                    // Obtém posição local
+                    int vm_id = (int)Ethernet::address().bytes[4];
+                    int32_t self_x = 0, self_y = 0;
+                    Origin self = get_origin();
+                    
+                    // Verifica quadrante
+                    Quadrant q_sender     = get_quadrant(*origin_ptr);
+                    Quadrant q_self       = get_quadrant(self);
+
+                    // Se o sender NÃO é do quadrante esperado, descarta
+                    if (q_sender != q_self) {
+                        printf("[NIC_Shm] DESCARTADO: sender VM%d em quadrante %s (esperado %s)\n",
+                            origin_ptr->mac[4], quadrant_name(q_sender), quadrant_name(q_self));
+                        return;  // Descarta a mensagem
+                    }
+                }
+            }
+            
 
             if (!this->notify(buf->data().protocol(), buf))
                 EngineT::release_buffer(buf);   // F3: sem observador, devolve semáforo

@@ -41,10 +41,16 @@ public:
 explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
     : _nic_ext(ext), _nic_int(inter)
 {
+    // Captura o MAC físico do socket (bytes[0]=0x00) antes que qualquer outra
+    // construção sobrescreva Ethernet::address() com o MAC do SHM (bytes[0]=0x02).
+    // Este MAC é usado como src nos frames enviados via nic_ext, permitindo que
+    // o SHM rx thread distinga frames locais (0x02) de frames forwarded do socket (0x00).
+    if (ext) _ext_hw_mac = ext->nic_mac();
+
     if (_nic_int) _nic_int->attach(this, ETHERTYPE);
-    if (_nic_ext) { // So gateway
+    if (_nic_ext) {
         _nic_ext->attach(this, ETHERTYPE);
-        _initialize_ptp(); 
+        _initialize_ptp();
     }
 }
 
@@ -77,7 +83,10 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
             Address dst_phs_mac = (dst_mac == Address::BROADCAST())
                             ? Address::BROADCAST()
                             : Address{0, 0, 0, 0, dst_mac.bytes[4], 0};
-            Buffer_t * buf = _nic_ext->alloc(dst_phs_mac, Ethernet::address(), ETHERTYPE, static_cast<unsigned int>(HEADER_SIZE + size));
+            // Usa o MAC físico (0x00...) como src para frames enviados via socket.
+            // O SHM rx thread usa src.bytes[0]==0x00 para identificar frames
+            // forwarded do socket e evitar re-broadcast (loop).
+            Buffer_t * buf = _nic_ext->alloc(dst_phs_mac, _ext_hw_mac, ETHERTYPE, static_cast<unsigned int>(HEADER_SIZE + size));
             if (!buf) return -1;
 
             _fill_protocol_header(buf, src_port, dst_port, timestamp_us, origin, data, size);
@@ -205,39 +214,52 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
             return;
         }
 
-        // Normal packet delivery
-        if(f.dst() == Address::BROADCAST()) {
-            Concurrent_Observed<Buffer_t, Port>::notifyAll(buf);
-        }
-        else {
-            Concurrent_Observed<Buffer_t, Port>::notify(hdr->dst_port, buf);
+        bool from_shm = _sender_is_internal(buf);
+
+        // Distinção entre mensagens locais e mensagens copiadas do socket para o SHM:
+        //   - MAC local (SHM) tem bytes[0] = 0x02  → gerada pela aplicação desta VM
+        //   - MAC socket externo tem bytes[0] = 0x00 → copiada do socket pelo gateway
+        // Somente mensagens locais devem ser reenviadas ao socket (evita loop
+        // socket→SHM→socket→SHM→...).
+        bool locally_originated = from_shm && (f.src().bytes[0] == 0x02);
+
+        // Entrega ao Communicator local:
+        //   - Sempre se veio do socket (entrega direta).
+        //   - Somente se for mensagem local se veio do SHM (evita entrega duplicada:
+        //     o frame que chegou do socket já foi entregue no path do socket).
+        if (!from_shm || locally_originated) {
+            if (f.dst() == Address::BROADCAST()) {
+                Concurrent_Observed<Buffer_t, Port>::notifyAll(buf);
+            } else {
+                Concurrent_Observed<Buffer_t, Port>::notify(hdr->dst_port, buf);
+            }
         }
 
-        if (_nic_ext) { 
-            if(_sender_is_internal(buf)) {
-                // Receive from SHM, forward to Socket if dst not local
-                if (f.dst() == Address::BROADCAST() || !_is_local(f.dst())) {
-
+        if (_nic_ext) {
+            if (from_shm) {
+                // SHM → Socket: somente para mensagens geradas localmente.
+                // Mensagens copiadas do socket (bytes[0]=0x00) NÃO são reenviadas
+                // ao socket — isso quebraria o loop de rebroadcast.
+                if (locally_originated && (f.dst() == Address::BROADCAST() || !_is_local(f.dst()))) {
                     Address dst_phs_mac = (f.dst() == Address::BROADCAST())
-                            ? Address::BROADCAST()
-                            : Address{0, 0, 0, 0, f.dst().bytes[4], 0};
-                    //
-                    auto * ext_buf = _nic_ext->alloc(dst_phs_mac, f.src(), etype, f.size());
+                        ? Address::BROADCAST()
+                        : Address{0, 0, 0, 0, f.dst().bytes[4], 0};
+                    // Usa _ext_hw_mac (bytes[0]=0x00) como src no frame de socket,
+                    // para que outros VMs possam identificar a origem corretamente.
+                    auto * ext_buf = _nic_ext->alloc(dst_phs_mac, _ext_hw_mac, etype, f.size());
                     if (ext_buf) {
-                        // Copiamos los datos del buffer SHM al buffer del Socket
                         std::memcpy(ext_buf->data().payload(), f.payload(), f.size());
-                        _nic_ext->send(ext_buf); 
+                        _nic_ext->send(ext_buf);
                     }
                 }
-            }
-            else { // Receive from Socket, forward to SHM if dst local
+            } else {
+                // Socket → SHM: encaminha ao SHM para componentes locais receberem.
+                // O src original (bytes[0]=0x00) é preservado para que o SHM rx
+                // saiba que NÃO deve reenviar ao socket.
                 if (f.dst() == Address::BROADCAST() || _is_local(f.dst())) {
-                    
                     Address dst_virt_mac = (f.dst() == Address::BROADCAST())
-                            ? Address::BROADCAST()
-                            : Address{0x02, 0, 0, 0, f.dst().bytes[4], (uint8_t)(hdr->dst_port % 256)};
-
-                    //
+                        ? Address::BROADCAST()
+                        : Address{0x02, 0, 0, 0, f.dst().bytes[4], (uint8_t)(hdr->dst_port % 256)};
                     auto * int_buf = _nic_int->alloc(dst_virt_mac, f.src(), etype, f.size());
                     if (int_buf) {
                         std::memcpy(int_buf->data().payload(), f.payload(), f.size());
@@ -246,8 +268,6 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
                 }
             }
         }
-
-        // this->free(buf);
     }
 
     bool _sender_is_internal(Buffer_t * buf) {
@@ -256,6 +276,7 @@ explicit Protocol(NIC_Ext * ext, NIC_Int * inter)
 
     NIC_Ext * _nic_ext;
     NIC_Int * _nic_int;
+    Address   _ext_hw_mac {};   // MAC físico do socket (bytes[0]=0x00)
 
     bool _is_master = false;
 

@@ -2,21 +2,19 @@
 # scripts/build_kernel_module.sh
 # Compila so2_location.ko para RISC-V.
 #
-# Segue exatamente o tutorial do professor (lisha.ufsc.br):
-#   curl linux-6.15.5.tar.xz
-#   make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- defconfig
-#   scripts/config --enable CONFIG_PREEMPT_RT
-#   make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- -j$(nproc)   ← só headers/modules_prepare, não a Image inteira
-#
 # vermagic esperado: "6.15.5 SMP preempt_rt mod_unload riscv"
+#
+# Workaround: o kernel Makefile rejeita caminhos com espaços (KERNEL_DIR e M=).
+# Solução: kernel source em /tmp/linux-6.15.5, módulo compilado em /tmp/so2_kmod.
 set -e
 
 CURDIR="${1:-$(pwd)}"
 MODULE_DIR="$CURDIR/kernel"
 MODULE_KO="$MODULE_DIR/so2_location.ko"
 KERNEL_VER="6.15.5"
-KERNEL_DIR="$CURDIR/arquivos-qemu/linux-${KERNEL_VER}"
+KERNEL_DIR="/tmp/linux-${KERNEL_VER}"
 KERNEL_TAR="$CURDIR/arquivos-qemu/linux-${KERNEL_VER}.tar.xz"
+BUILD_TMPDIR="/tmp/so2_kmod"
 EXPECTED_VERMAGIC="6.15.5 SMP preempt_rt mod_unload riscv"
 
 # ── 0. Já existe com vermagic correto? ────────────────────────────────────────
@@ -42,23 +40,35 @@ for pkg in bison flex libssl-dev libelf-dev bc; do
 done
 if [ -n "$MISSING" ]; then
     echo "  Instalando:$MISSING"
-    sudo apt-get install -y $MISSING 2>&1 | grep -E "install|already"
+    sudo apt-get install -y $MISSING
 fi
 
-# ── 2. Cross-compiler RISC-V ─────────────────────────────────────────────────
+# ── 2. Host GCC (Ubuntu 24.04 pode não ter bare 'gcc', só gcc-13/gcc-14) ─────
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+HOSTCC=""
+for ver in "" "-14" "-13" "-12" "-11"; do
+    command -v "gcc${ver}" &>/dev/null && HOSTCC="gcc${ver}" && break
+done
+if [ -z "$HOSTCC" ]; then
+    echo "ERRO: nenhum gcc encontrado. Instale com: sudo apt-get install gcc"
+    exit 1
+fi
+echo "  Host compiler:  $($HOSTCC --version | head -1)"
+
+# ── 3. Cross-compiler RISC-V ─────────────────────────────────────────────────
 CC_RISCV=""
 for ver in 14 13 12; do
-    command -v riscv64-linux-gnu-gcc-${ver} &>/dev/null && CC_RISCV="riscv64-linux-gnu-gcc-${ver}" && break
+    command -v "riscv64-linux-gnu-gcc-${ver}" &>/dev/null && CC_RISCV="riscv64-linux-gnu-gcc-${ver}" && break
 done
 [ -z "$CC_RISCV" ] && command -v riscv64-linux-gnu-gcc &>/dev/null && CC_RISCV="riscv64-linux-gnu-gcc"
 if [ -z "$CC_RISCV" ]; then
     echo "  Instalando gcc-riscv64-linux-gnu..."
-    sudo apt-get install -y gcc-riscv64-linux-gnu 2>&1 | grep -E "install|already"
+    sudo apt-get install -y gcc-riscv64-linux-gnu
     CC_RISCV="riscv64-linux-gnu-gcc"
 fi
 echo "  Cross-compiler: $($CC_RISCV --version | head -1)"
 
-# ── 3. Kernel source ─────────────────────────────────────────────────────────
+# ── 4. Kernel source (extraído para /tmp — sem espaços no caminho) ────────────
 if [ ! -d "$KERNEL_DIR" ]; then
     mkdir -p "$CURDIR/arquivos-qemu"
     if [ ! -f "$KERNEL_TAR" ]; then
@@ -73,19 +83,17 @@ if [ ! -d "$KERNEL_DIR" ]; then
         SIZE=$(stat -c%s "${KERNEL_TAR}.tmp" 2>/dev/null || echo 0)
         if [ "$SIZE" -lt 10000000 ]; then
             rm -f "${KERNEL_TAR}.tmp"
-            echo ""
             echo "ERRO: download falhou (${SIZE} bytes)."
             echo "Baixe manualmente e coloque em: $KERNEL_TAR"
-            echo "URL: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VER}.tar.xz"
             exit 1
         fi
         mv "${KERNEL_TAR}.tmp" "$KERNEL_TAR"
     fi
-    echo "  Extraindo linux-${KERNEL_VER}.tar.xz..."
-    tar -xf "$KERNEL_TAR" -C "$CURDIR/arquivos-qemu/"
+    echo "  Extraindo linux-${KERNEL_VER}.tar.xz para /tmp/ ..."
+    tar -xf "$KERNEL_TAR" -C "/tmp/"
 fi
 
-# ── 4. Prepara kernel — segue tutorial do professor ──────────────────────────
+# ── 5. Prepara kernel ─────────────────────────────────────────────────────────
 NEEDS_PREPARE=0
 if [ ! -f "$KERNEL_DIR/include/generated/autoconf.h" ]; then
     NEEDS_PREPARE=1
@@ -95,23 +103,20 @@ elif ! grep -q "^CONFIG_PREEMPT_RT=y" "$KERNEL_DIR/.config" 2>/dev/null; then
 fi
 
 if [ "$NEEDS_PREPARE" = "1" ]; then
-    echo "  Passo 1: defconfig (igual ao tutorial do professor)"
     cd "$KERNEL_DIR"
     rm -f .config
 
-    make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- HOSTCC=gcc LOCALVERSION="" \
-        defconfig 2>&1 | tail -3
+    echo "  Passo 1: defconfig"
+    make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- HOSTCC="$HOSTCC" LOCALVERSION="" \
+        defconfig
 
-    echo "  Passo 2: habilitando CONFIG_PREEMPT_RT (igual ao tutorial do professor)"
+    echo "  Passo 2: CONFIG_PREEMPT_RT"
     scripts/config --enable CONFIG_PREEMPT_RT
-
-    # olddefconfig resolve dependências sem prompt interativo
-    make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- HOSTCC=gcc LOCALVERSION="" \
-        olddefconfig 2>&1 | tail -3
+    make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- HOSTCC="$HOSTCC" LOCALVERSION="" \
+        olddefconfig
 
     grep -q "^CONFIG_PREEMPT_RT=y" .config || {
         echo "ERRO: CONFIG_PREEMPT_RT=y não foi aceito."
-        echo "      Verifique se CONFIG_EXPERT=y está no .config:"
         grep "EXPERT\|PREEMPT" .config | head -5
         exit 1
     }
@@ -119,28 +124,33 @@ if [ "$NEEDS_PREPARE" = "1" ]; then
 
     echo "  Passo 3: modules_prepare"
     make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- CC="$CC_RISCV" \
-        HOSTCC=gcc LOCALVERSION="" \
-        scripts prepare modules_prepare -j"$(nproc)" 2>&1 | tail -5
+        HOSTCC="$HOSTCC" LOCALVERSION="" \
+        scripts prepare modules_prepare -j"$(nproc)"
 
     cd "$CURDIR"
 fi
 
-# ── 5. Compila o módulo ───────────────────────────────────────────────────────
+# ── 6. Compila o módulo em /tmp (M= não pode ter espaços) ─────────────────────
 echo "  Compilando módulo..."
-make -C "$KERNEL_DIR" M="$MODULE_DIR" \
+rm -rf "$BUILD_TMPDIR"
+mkdir -p "$BUILD_TMPDIR"
+cp "$MODULE_DIR/Makefile" "$MODULE_DIR/so2_location.c" "$BUILD_TMPDIR/"
+
+make -C "$KERNEL_DIR" M="$BUILD_TMPDIR" \
     ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- CC="$CC_RISCV" \
-    HOSTCC=gcc LOCALVERSION="" KBUILD_MODPOST_WARN=1 \
-    modules 2>&1 | grep -v "^make\[" | grep -v "^  SYNC\|^  LDS\|^  VDS\|^  UPD"
+    HOSTCC="$HOSTCC" LOCALVERSION="" KBUILD_MODPOST_WARN=1 \
+    modules
+
+cp "$BUILD_TMPDIR/so2_location.ko" "$MODULE_KO"
 
 [ -f "$MODULE_KO" ] || { echo "ERRO: so2_location.ko não gerado"; exit 1; }
 
-# ── 6. Valida vermagic ────────────────────────────────────────────────────────
+# ── 7. Valida vermagic ────────────────────────────────────────────────────────
 ACTUAL=$(strings "$MODULE_KO" | grep "^vermagic=" | sed 's/^vermagic=//')
 echo "  vermagic gerado:   '$ACTUAL'"
 echo "  vermagic esperado: '$EXPECTED_VERMAGIC'"
 if [ "$ACTUAL" != "$EXPECTED_VERMAGIC" ]; then
     echo "ERRO: vermagic incorreto — o insmod vai falhar na VM"
-    echo "      Tente: make kernel-module-clean && make kernel-module"
     exit 1
 fi
 echo "  ✓ vermagic correto"

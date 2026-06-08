@@ -89,6 +89,10 @@ public:
     bool is_mine(Buffer_t * buf) {
         return EngineT::is_mine(buf);
     }
+     
+    Address nic_mac() const { 
+        return EngineT::mac(); 
+    }
 
 protected:
     Buffer_t * get_free_buffer() override {

@@ -1,0 +1,4 @@
+timestamp,test_name,total_vms,kernel_ok,quad_ok,vms_sync,vms_pubsub,msgs_sent,rsp_recv,lat_avg_us,lat_min_us,lat_max_us
+2026-06-07_22:42:39,T1_cobertura_maxima,24,24,24,0,0,200,0,0,0,0
+2026-06-07_22:44:46,T2_stress_throughput,6,6,6,0,0,400,0,0,0,0
+2026-06-07_22:45:52,T3_pubsub_escala,24,24,24,20,20,40,20,0,0,0

@@ -1,4 +1,4 @@
-# SO2 — Projeto 1: Comunicação Ethernet com Raw Sockets
+# SO2 — Sistema de Comunicação para Veículos Autônomos
 
 **Disciplina:** INE5424 — Sistemas Operacionais II · UFSC 2026/1  
 **Grupo A6:** Ewaldo Uhlmann Junior (22200358) · Gustavo Correa da Cunha (19203743) · Santiago Maszong (946630)
@@ -7,350 +7,220 @@
 
 ## O que é
 
-Implementação de comunicação entre instâncias via **Ethernet raw sockets** (`AF_PACKET`).
-Suporta dois modos:
-
-1. **Broadcast**: Mensagens para todas as instâncias na mesma interface (compatível com versões anteriores)
-2. **Unicast**: Mensagens ponto-a-ponto para MAC específico (VM → VM)
-
-A arquitetura segue o modelo em camadas da disciplina:
-
-```
-Aplicação (Component)
-    └── Communicator<Protocol>   — porta lógica; blocking receive (semáforo)
-            └── Protocol<NIC>    — cabeçalho (portas e TIMESTAMP); demultiplexação
-                    └── NIC<Engine>  — buffers, estatísticas, observer por EtherType
-                            └── Engine    — AF_PACKET raw socket (Linux)
-                                  └── Kernel
-```
-
-### Fluxo de envio
-
-**Broadcast:**
-`App` → `Communicator::send()` → `Protocol::send(broadcast)` → `NIC::send()` → `Engine::sendto()`
-
-**Unicast:**
-`App` → `Communicator::send(dst_mac, dst_port)` → `Protocol::send(dst_mac)` → `NIC::send()` → `Engine::sendto()`
-
-### Fluxo de recepção
-
-`Engine::recv()` ← `NIC::receive_into()` ← `Protocol._receiver_thread` → `NIC::notify(EtherType)` → `Protocol::update()` → `Concurrent_Observed::notify(porta)` → `Communicator` (semáforo v()) → `Component`
-
-
-## Comandos disponíveis
-
-| Comando | O que faz |
-|---------|-----------|
-| `make` | Compila tudo (x86 + RISC-V), empacota e roda teste automático PTP + Latency|
-| `make build` | Compila versão x86 (`app`) |
-| `make build-riscv` | Compila versão RISC-V estática (`app_riscv`) |
-| `make test-ptp` | Executa o teste PTP com múltiplas VMs no QEMU |
-| `make test-latency` | Executa o teste de latência com múltiplas VMs no QEMU |
-| `make test-unit` | Executa todos os testes unitários (timestamp, position, spatial) |
-| `make test-timestamp` | Executa teste unitário de unicidade de timestamp (PTP local) |
-| `make test-position` | Executa teste de posição relativa e LocationManager |
-| `make test-spatial` | Executa teste de quadrantes e cálculo de distância (M8) |
-| `make kill` | Encerra todas as VMs QEMU |
-| `make stop` | Encerra VMs + sessão tmux |
-| `make clean` | Remove binários, logs e arquivos temporários |
-
-Parâmetros opcionais:
-- `NUM_VMS` (default: 5) → quantidade de VMs
-- `NUM_MSGS` (default: 100) → número de mensagens enviadas
-
-Exemplo:
-```bash
-make NUM_VMS=3 NUM_MSGS=50
-```
+Sistema distribuído de comunicação entre veículos autônomos e unidades de controle viário (RSU), executando em 24 máquinas virtuais RISC-V sob QEMU. Implementa uma pilha de rede em camadas sobre **Ethernet raw sockets** (`AF_PACKET`, EtherType `0x88B5`), sincronização temporal via **PTP (IEEE 1588)**, sincronização espacial via **módulo de kernel Linux** e comunicação publish-subscribe via **Interest/Response (IEEE 1451 TEDS)**.
 
 ---
 
-## Configuração de Testes via CSV
+## Arquitetura
 
-A aplicação `app` pode ser configurada via arquivo CSV para definir qual VM envia/recebe mensagens e para qual destino.
+```
+Aplicação (RCU / LocationSensor)
+    └── SmartData / Component
+            └── Communicator<Protocol>     porta lógica; receive bloqueante
+                    └── Protocol<NIC_Socket, NIC_Shm>
+                            ├── NIC_Socket<Engine_Socket>   rede externa (AF_PACKET)
+                            └── NIC_Shm<Engine_Shm>         memória compartilhada intra-VM
+```
 
-### Uso
+### VMs e papéis
+
+| VMs | Papel | Posição |
+|-----|-------|---------|
+| 1 | RSU — quadrante **11** (x≥0, y≥0) | (500, 500) |
+| 2 | RSU — quadrante **01** (x<0, y≥0) | (−500, 500) |
+| 3 | RSU — quadrante **10** (x≥0, y<0) | (500, −500) |
+| 4 | RSU — quadrante **00** (x<0, y<0) | (−500, −500) |
+| 5–24 | Veículos | posição inicial variada; movimento aleatório ±10m/500ms |
+
+### Módulo de kernel (`so2_location.c`)
+
+O módulo `so2_location.ko` expõe `/proc/so2_location` com a posição atual da VM:
+
+```
+x=<N> y=<N>
+```
+
+- RSUs: posição fixa nos cantos ±500
+- Veículos: delta aleatório `[-10, +10]` a cada 500ms via `get_random_u32()` + `timer_list`
+- Parâmetro de carga: `insmod so2_location.ko vm_id=<N>`
+
+### Sistema de quadrantes
+
+Quadrante de B em relação a A é determinado pelo sinal de `(B.x − A.x, B.y − A.y)`:
+
+| dx | dy | Quadrante |
+|----|----|-----------|
+| ≥0 | ≥0 | **11** |
+| <0 | ≥0 | **01** |
+| ≥0 | <0 | **10** |
+| <0 | <0 | **00** |
+
+### Modos de operação
+
+| Modo | Descrição |
+|------|-----------|
+| `latency` | RSUs respondem LOC broadcasts com RSP unicast; veículos medem latência |
+| `pubsub` | RSUs como PRODUCER (POSITION, QUADRANT); veículos como CONSUMER (Interest/Response) |
+| `full` | latency seguido de pubsub |
+| `ptp` | só fase de sincronização PTP (60s) |
+
+---
+
+## Comandos
 
 ```bash
-./app [interface] [csv_file]
+make              # build x86 + RISC-V + kernel + test-all
+make test-all     # roda T1 + T2 + T3 em sequência
+make test-T1      # Cobertura máxima: 24 VMs × 10 msgs
+make test-T2      # Stress de throughput: 6 VMs × 200 msgs
+make test-T3      # PubSub em escala: 24 VMs × 40 msgs (P5)
+make build        # só compilação x86
+make build-riscv  # só compilação RISC-V estático
+make kernel       # só módulo de kernel
+make kill         # encerra todas as VMs QEMU
+make clean        # remove binários gerados (preserva Image e initramfs.cpio)
 ```
 
-Exemplos:
-```bash
-./app eth0 test/communication/tests.csv           # Explícito
-./app eth0                                         # Usa padrão (test/communication/tests.csv)
-./app                                              # Usa eth0 e teste padrão
-```
-
-### Formato CSV
-
-Arquivo localizado em `test/communication/tests.csv` com as colunas:
-
-```csv
-vm_id,component_name,port,num_messages,dst_vm,dst_port,msg_count,delay_ms
-```
-
-| Campo | Tipo | Descrição |
-|-------|------|-----------|
-| `vm_id` | int | ID da VM (1-5) |
-| `component_name` | string | Nome do componente (`sensor`, `ecu`, `powertrain`, etc) |
-| `port` | int | Porta do componente (5000+) |
-| `num_messages` | int | Total de mensagens para o teste |
-| `dst_vm` | int | VM destino para envio |
-| `dst_port` | int | Porta destino |
-| `msg_count` | int | Quantidade de mensagens a enviar (0 = apenas recebe) |
-| `delay_ms` | int | Delay entre mensagens em ms |
-
-### Exemplo
-
-```csv
-vm_id,component_name,port,num_messages,dst_vm,dst_port,msg_count,delay_ms
-1,sensor,5001,100,2,5002,10,5
-1,powertrain,5003,100,3,5002,0,0
-2,ecu,5002,100,1,5001,0,0
-3,gateway,5000,100,1,5001,0,0
-```
-
-**Interpretação:**
-- **VM1 sensor**: Envia 10 mensagens para VM2 ECU, com 5ms de delay entre cada
-- **VM1 powertrain**: Apenas recebe (msg_count=0)
-- **VM2 ecu**: Apenas recebe
-- **VM3 gateway**: Apenas recebe
-
-### Arquivos de Teste Disponíveis
-
-| Arquivo | Descrição |
-|---------|-----------|
-| `test/communication/tests.csv` | Teste padrão com 1 sender (VM1→VM2) |
-| `test/communication/tests_simple.csv` | Teste simples: 10 mensagens VM1→VM2 |
-| `test/communication/tests_multi_vm.csv` | Múltiplas VMs enviando simultaneamente |
-| `test/communication/tests_stress.csv` | Teste de carga com alta frequência |
-
-### Resultado dos Testes
-
-Os resultados aparecem nos logs das VMs em `logs/`:
-
-```
-logs/vm1.log
-logs/vm2.log
-...
-```
-
-Cada log contém:
-- Mensagens enviadas/recebidas
-- Timestamps de envio/recebimento
-- Latências calculadas (RTT / 2)
-- Estatísticas finais (média, p50, p90, p99)
-
----
-
-### 🧪 **Teste automático de latência**
+**Parâmetros sobrescrevíveis sem editar o Makefile:**
 
 ```bash
-make test-latency
+make test-T1 T1_VMS=12 T1_DURATION=30
+make test-T2 T2_MSGS=100
+make analyze LOGS=logs/T1 NAME=T1_rerun   # reanálise sem rodar VMs
 ```
 
-O teste executa múltiplas VMs em paralelo usando QEMU e rede multicast virtual.
-O comportamento da aplicação segue um padrão de benchmark distribuído:
-
-- A **VM1 atua como nó emissor (sender)**  
-- As demais VMs atuam como **receptoras (receivers)**
-
-#### Fluxo do teste
-
-1. A VM1 envia mensagens do tipo `PING` para **todas as outras VMs**
-2. Cada VM receptora, ao receber um `PING`:
-   - responde imediatamente com um `PONG`
-   - preserva o timestamp original da mensagem
-3. Ao receber o `PONG`, a VM1:
-   - calcula o **RTT (Round-Trip Time)**
-   - estima a latência como `RTT / 2`
-   - armazena a amostra
-
-#### Coleta de métricas
-
-As amostras de latência são armazenadas e, ao final da execução, são calculadas para VM1 (Sender):
-
-- média
-- mínimo
-- máximo
-- percentis (p50, p90, p99)
 ---
 
+## Suite de Testes
 
-#### Saída esperada:
-=== Teste SO2 P1 — 5 VMs, 100 msgs ===
+A suite é composta por três cenários com objetivos e critérios de sucesso distintos. Ao final de cada teste, `scripts/analyze_logs.sh` gera um relatório em `results/` e registra uma linha em `results/summary.csv` para acompanhamento histórico.
 
-VM1 MAC=00:00:00:00:00:01
-VM2 MAC=00:00:00:00:00:02
-VM3 MAC=00:00:00:00:00:03
-VM4 MAC=00:00:00:00:00:04
-VM5 MAC=00:00:00:00:00:05
-...
+### T1 — Cobertura Máxima
 
->>> Rodando testes (60s)...
-
-=== Resultados ===
-
---- VM1 ---
-=== Latencia de Comunicação - VM1 ===
-média    : 2504 µs
-mín      : 850 µs
-máx      : 21434 µs
-p50      : 2115 µs
-p90      : 3651 µs
-p99      : 21331 µs
-==============================
-
---- VM2 ---
-
---- VM3 ---
-
---- VM4 ---
-
---- VM5 ---
-
-✓ logs em logs/
-
----
-Logs
-
-Os logs completos de cada VM ficam em:
-
-logs/vm1.log
-logs/vm2.log
-...
-
-### 🧪 **Teste automático PTP**
-
-```bash
-make test-ptp
+```
+make test-T1
 ```
 
-Este teste valida a precisão da sincronização de relógio entre as máquinas virtuais utilizando o protocolo PTP (Precision Time Protocol) simplificado. O objetivo é garantir que todas as VMs compartilhem a mesma noção de tempo, essencial para o cálculo preciso de latências em sistemas distribuídos.
+**Configuração:** 24 VMs · 10 mensagens · modo `latency` · 45s
 
-- A **VM1 atua como master**  
-- As demais VMs atuam como **slaves**
+**Objetivo:** verificar que as 4 RSUs conseguem atender todos os 20 veículos simultaneamente sem perder mensagens. É o cenário mais próximo do deployment real — alta concorrência, baixo volume por VM.
 
-#### Fluxo do teste
+**Critério de sucesso:** ≥ 18/20 veículos recebem ao menos 1 RSP durante o período.
 
-1. Eleição de Master/Slave:
-      -A VM1 é instanciada automaticamente como PTP Master. Ela serve como a referência de tempo (Grandmaster clock).
-      -As VMs 2 a 5 são instanciadas como PTP Slaves.
-
-2. Troca de Mensagens (Sync/Follow Up):
-      -O Master envia periodicamente pacotes de sincronização com seu timestamp atual.
-      -Os Slaves recebem esses pacotes e respondem com requisições de atraso para calcular o tempo de trânsito na rede (Path Delay).
-
-3. Cálculo de Offset:
-      -Cada Slave calcula a diferença entre seu relógio local e o relógio do Master.
-      -O Slave ajusta seu relógio lógico via ClockManager para eliminar o desvio (drift)
-
-#### Coleta de métricas
-
-Ao final do teste, o comando _print-ptp filtra os logs para exibir a saúde da sincronização:
-   -Sync Offset: O erro residual entre o Slave e o Master (medido em microsegundos).
-   -Path Delay (MS/SM): O tempo que a mensagem leva para atravessar a rede virtual entre Master-Slave e Slave-Master.
-   -Asimetría: Diferença entre os caminhos de ida e volta, usada para refinar o ajuste.
-   -Ciclos de Sincronização: Quantidade de ajustes realizados durante o tempo de teste.
----
-
-
-#### Saída esperada:
-
-=========================================
-  TEST PTP — 5 VMs
-=========================================
->>> Correndo test PTP (60s)...
-
-=== Resultados PTP ===
-
---- VM1 ---
-[PTP] VM1 detected: Initializating PTPMaster...
-[PTPMaster] Synchronization loop started (period=100 ms)
-[PTPMaster] Thread started
-[PTPMaster] ---- Sync cycle start ----
-[PTPMaster] SYNC sent: t1=1778489818354873 us (result=43)
-[PTPMaster] FOLLOW_UP sent: t1=1778489818354873 us (result=43)
-[PTPMaster] DELAY_REQ received from 02:00:00:00:02:88: t3=1778489818536677 us, t4=1778489818558247 us
-[PTPMaster] DELAY_REQ received from 02:00:00:00:02:88: t3=1778489818536677 us, t4=1778489818607641 us
-[PTPMaster] DELAY_REQ received from 02:00:00:00:03:88: t3=1778489818551686 us, t4=1778489818655626 us
-[PTPMaster] Received 3 DELAY_REQ messages
-[PTPMaster] DELAY_RESP sent to 02:00:00:00:02:88: t1(t4)=1778489818558247 us, t3=1778489818536677 us (result=43)
-[PTPMaster] DELAY_RESP sent to 02:00:00:00:02:88: t1(t4)=1778489818607641 us, t3=1778489818536677 us (result=43)
-[PTPMaster] DELAY_RESP sent to 02:00:00:00:03:88: t1(t4)=1778489818655626 us, t3=1778489818551686 us (result=43)
-...
-
---- VM2 ---
-[PTP] VM2 detected: Instantiating PTPSlave...
-[PTPSlave] Thread started
-[PTPSlave] Synchronization loop started
-[PTPSlave] ---- Sync cycle start ----
-[PTPSlave] SYNC received: t1=1778489818354873 us, t2=1778489818358536 us
-[PTPSlave] FOLLOW_UP received: precise t1=1778489818354873 us
-[PTPSlave] DELAY_REQ sent: t3=1778489818536677 us (result=43)
-[PTPSlave] DELAY_REQ sent: t3=1778489818536677 us
-[PTPSlave] DELAY_RESP received: t4=1778489818558247 us, t3_echo=1778489818536677 us
-[PTPSlave] Timestamps: t1=1778489818354873, t2=1778489818358536, t3=1778489818536677, t4=1778489818558247
-[PTPSlave] d_ms=3663 us, d_sm=21570 us, clock_offset=8953 us
-[PTPSlave] Cycle complete: offset applied = 8953 us
-...
-==============================
-
-✓ logs em logs/
+**O que valida:**
+- Módulo kernel carregado em todas as 24 VMs (`/proc/so2_location` disponível)
+- QuadrantTest 4/4 em todas as VMs
+- RSUs ativas e responsivas sob carga paralela
 
 ---
-Logs
 
-Os logs completos de cada VM ficam em:
+### T2 — Stress de Throughput
 
-logs/ptp_vm1.log
-logs/ptp_vm2.log
+```
+make test-T2
+```
+
+**Configuração:** 6 VMs · 200 mensagens · modo `latency` · 120s
+
+**Objetivo:** validar que a latência se mantém estável sob alta taxa de mensagens contínuas. Com 200 mensagens × 500ms = 100s de transmissão ininterrupta, detecta degradação de desempenho ao longo do tempo, vazamentos de buffer e colisões de semáforo.
+
+**Critério de sucesso:** latência média < 50ms para cada veículo (VMs 5 e 6).
+
+**O que valida:**
+- Estabilidade da latência ao longo do tempo (sem crescimento progressivo)
+- Ausência de perda de mensagens sob alta taxa
+- Integridade do semáforo do Communicator sob carga prolongada
+
+---
+
+### T3 — PubSub em Escala
+
+```
+make test-T3
+```
+
+**Configuração:** 24 VMs · 40 mensagens · modo `pubsub` · 60s
+
+**Objetivo:** validar o P5 completo — todos os veículos enviam `InterestMsg` e recebem `ResponseMsg` de `POSITION` e `QUADRANT` das RSUs via modelo time-triggered (IEEE 1451 TEDS).
+
+**Critério de sucesso:** ≥ 15/20 veículos recebem POSITION e ≥ 10/20 recebem QUADRANT.
+
+**O que valida:**
+- `SmartData` PRODUCER nas RSUs: dispara thread periódica ao receber Interest
+- `SmartData` CONSUMER nos veículos: envia Interest, coleta Responses via `get()`
+- Distinção correta entre `InterestMsg` (12 bytes) e `ResponseMsg` (20 bytes) pelo tamanho do payload
+- Serialização/deserialização de `TEDSType::POSITION` e `TEDSType::QUADRANT`
+- Escalonamento por `vm_id` evitando inundação simultânea da rede
+
+---
+
+### Relatório unificado
+
+Após cada teste, `scripts/analyze_logs.sh` imprime na tela e salva em `results/`:
+
+```
+================================================================
+  SO2 INE5424 — Grupo A6 — Relatório de Teste
+================================================================
+  Teste      : T1_cobertura_maxima
+  Data/Hora  : 2026-06-08_14:23:01
+================================================================
+
+VM     KernelMod  QuadTest     SyncMsgs   Lat_med(us)  PubSub
+----------------------------------------------------------------------
+VM1    YES        4/4          8          ---          ---
+VM2    YES        4/4          6          ---          ---
+...
+VM5    YES        4/4          9          12430us      ---
 ...
 
+================================================================
+  SUMÁRIO — T1_cobertura_maxima
+================================================================
+  VMs executadas    : 24
+  Módulo kernel OK  : 24/24
+  QuadrantTest 4/4  : 24/24
+  VMs com sync      : 20/24
+  Total msgs LOC    : 180
+  Total RSP/POSITION: 156
+  Latência média    : 11800 us
+  Latência min/max  : 3200/48900 us
 
+  VEREDICTO: [PASS] Todos os critérios atendidos
+================================================================
+```
+
+O arquivo `results/summary.csv` acumula uma linha por execução com timestamp, permitindo comparar resultados entre rodadas.
+
+---
 
 ## Estrutura do projeto
 
 ```
-include/
-  ethernet.h          — Frame, Address, Protocol, MTU
-  engine.h            — interface Engine (AF_PACKET)
-  nic.h               — NIC<Engine> template; buffers; estatísticas; observer
-  protocol.h          — Protocol<NIC> template; header porta; receiver_thread
-  communicator.h      — Communicator<Protocol> template; semáforo bloqueante
-  message.h           — Message; serialização até MTU bytes
-  vehicle.h           — Vehicle; VM com NIC, Protocol e componentes
-  component.h         — Component; processo lógico que usa Communicator
-  buffer.h            — Buffer<T> genérico com pool
-  observer.h          — Conditional_Data_Observer / Concurrent_Observer
-  list.h / traits.h / so2_semaphore.h — utilitários
-
-src/
-  engine.cpp          — implementação AF_PACKET (socket, bind, send, recv)
-  ethernet.cpp        — inicialização do endereço estático
-  message.cpp         — implementação de Message
-  app.cpp             — aplicação: instancia NIC→Protocol→Communicator, stdin→send
-                       Suporta broadcast (msg) e unicast (MAC:msg)
-
----
-
-## Requisitos
-
-- Linux (AF_PACKET exclusivo do kernel Linux)
-- `g++` com C++20
-- `sudo` para abrir raw sockets
-
----
-
-## Troubleshooting
-
-| Erro | Causa | Solução |
-|------|-------|---------|
-| `Operation not permitted` | Sem root | Os targets `make run*` já usam `sudo` |
-| `No such device` | Interface incorreta | `ip link show` para listar |
-| `[TX] -1 bytes` | Socket não abriu | Verifique interface e permissões |
-| Sessão tmux já existe | Sessão anterior ativa | `tmux kill-session -t so2-vms` |
-| Teste unicast falha | Interface loopback | Use `-f` para listar interfaces não virtuais |
-| Não captura MAC corretamente | Log não foi gravado | Aumente `sleep 2` em `test_unicast.sh` |
-
+├── Makefile
+├── app/
+│   ├── main.cpp          wiring principal; despacha para RCU ou LocationSensor
+│   ├── vehicle.h         tipos Vehicle, Component e aliases da pilha
+│   ├── spatial.h         Origin, Quadrant (00/01/10/11), LocationManager, PositionTracker
+│   ├── rcu.h             RSU: run() latency + run_pubsub() PRODUCER
+│   ├── sensor.h          Veículo: run() latency + run_pubsub() CONSUMER
+│   ├── pubsub.h          TEDSType, InterestMsg (12B), ResponseMsg (20B), helpers
+│   └── smart_data.h      SmartData PRODUCER/CONSUMER com thread periódica
+├── lib/
+│   ├── core/             buffer.h, list.h, observer.h, so2_semaphore.h, traits.h
+│   ├── network/          ethernet, NIC, Engine_Socket, Engine_Shm, NIC_Shm, NIC_Socket
+│   ├── protocol/         Protocol, Communicator, Message
+│   └── time/             ClockManager, PTP master/slave, ptp_defs
+├── src/                  implementações .cpp
+├── kernel/
+│   ├── so2_location.c    módulo Linux: /proc/so2_location, timer_list, spinlock
+│   └── Makefile
+├── scripts/
+│   ├── build_kernel_module.sh  compila o .ko para RISC-V (segue tutorial LISHA)
+│   ├── pack.sh                 empacota app_riscv + .ko no initramfs
+│   └── analyze_logs.sh         analisa logs de VMs e gera relatório + CSV
+├── test/
+│   ├── communication/    CSVs de configuração de testes
+│   └── test_*.cpp        testes unitários (posição, timestamp, NIC, engine)
+└── results/              relatórios gerados (ignorado pelo git)
+```

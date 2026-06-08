@@ -62,7 +62,7 @@ public:
                 fflush(stdout);
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
             }
-            std::this_thread::sleep_for(std::chrono::seconds(3));
+            std::this_thread::sleep_for(std::chrono::seconds(15));
             running = false;
         });
 

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "clock_manager.h"
-#include "../../app/spatial.h"
 #include "ptp_defs.h"
 #include "../core/buffer.h"
 #include "../network/ethernet.h"

@@ -1,3 +1,21 @@
+# =============================================================================
+# Makefile — INE5424 SO2 / 2026-1 — Grupo A6
+# =============================================================================
+#
+# Targets principais:
+#   make            → build x86 + RISC-V + kernel + pack + test-all
+#   make test-all   → roda T1 + T2 + T3 em sequência, gera relatório unificado
+#   make test-T1    → 24 VMs × 10 msgs  | latency  | cobre todos os veículos
+#   make test-T2    → 6  VMs × 200 msgs | latency  | stress de throughput
+#   make test-T3    → 24 VMs × 40 msgs  | pubsub   | valida P5 em escala
+#   make build      → só x86
+#   make build-riscv→ só RISC-V
+#   make kernel     → só módulo kernel
+#   make analyze LOGS=logs/T1 NAME=T1_rerun  → reanálise de logs existentes
+#   make kill       → mata todas as VMs QEMU
+#   make clean      → remove binários gerados (preserva Image e initramfs.cpio)
+# =============================================================================
+
 CXX       := g++
 CXX_RISCV := riscv64-linux-gnu-g++
 CXXFLAGS  := -std=c++17 -Wall -Wextra -w -pthread \
@@ -24,16 +42,43 @@ INITRAMFS     := $(QEMU_DIR)/initramfs.cpio
 INITRAMFS_OUT := $(QEMU_DIR)/initramfs_custom.cpio
 IMAGE         := $(QEMU_DIR)/Image
 MCAST         := 230.0.0.1:1234
-NUM_VMS       ?= 24
-NUM_MSGS      ?= 40
-TEST_DURATION ?= 60
 LOGS_DIR      := logs
+RESULTS_DIR   := results
 KERNEL_KO     := kernel/so2_location.ko
 
-.PHONY: all build build-riscv kernel pack test kill clean
+# Durações por teste (override: make test-T2 T2_DURATION=90)
+T1_VMS      ?= 24
+T1_MSGS     ?= 10
+T1_DURATION ?= 60
+T1_MODE     ?= latency
 
-all: build build-riscv kernel pack test
+T2_VMS      ?= 6
+T2_MSGS     ?= 200
+T2_DURATION ?= 120
+T2_MODE     ?= latency
 
+T3_VMS      ?= 24
+T3_MSGS     ?= 40
+T3_DURATION ?= 60
+T3_MODE     ?= pubsub
+
+# Para 'make analyze'
+LOGS ?= logs
+NAME ?= manual
+
+# =============================================================================
+.PHONY: all build build-riscv kernel pack \
+        test-all test-T1 test-T2 test-T3 \
+        analyze kill clean
+
+# =============================================================================
+# Default: build tudo e roda test-all
+# =============================================================================
+all: build build-riscv kernel test-all
+
+# =============================================================================
+# Compilação
+# =============================================================================
 build:
 	$(CXX) $(CXXFLAGS) $(SRCS) -o $(APP)
 	@echo "✓ $(APP) compilado (x86)"
@@ -47,45 +92,134 @@ kernel: $(KERNEL_KO)
 $(KERNEL_KO): kernel/so2_location.c kernel/Makefile
 	@bash scripts/build_kernel_module.sh "$(CURDIR)"
 
-pack: build-riscv kernel
+# =============================================================================
+# Pack interno — não chame diretamente; use _pack via test targets
+# =============================================================================
+_pack-%:
 	@bash scripts/pack.sh "$(CURDIR)" "arquivos-qemu/tmp/rootfs" \
 	    "$(APP_RISCV)" "$(INITRAMFS)" "$(INITRAMFS_OUT)" \
-	    "test/communication/tests.csv" "latency" "$(NUM_MSGS)" "$(NUM_VMS)"
+	    "test/communication/tests.csv" \
+	    "$($*_MODE)" "$($*_MSGS)" "$($*_VMS)"
 
-test: pack
-	@echo ""
-	@echo "=== Teste SO2 — $(NUM_VMS) VMs, $(NUM_MSGS) msgs ==="
-	@mkdir -p $(LOGS_DIR)
-	@for i in $$(seq 1 $(NUM_VMS)); do \
+# =============================================================================
+# Macro interna para lançar VMs
+# _launch_vms NUM_VMS LOGS_SUBDIR
+# =============================================================================
+define _launch_vms
+	@mkdir -p $(LOGS_DIR)/$(2)
+	@for i in $$(seq 1 $(1)); do \
 		mac=$$(printf "00:00:00:00:%02X:00" $$i); \
 		qemu-system-riscv64 -m 128M -M virt -nographic \
 			-kernel $(IMAGE) -initrd $(INITRAMFS_OUT) \
 			--append "rdinit=/so2_start.sh" \
 			-netdev socket,id=net0,mcast=$(MCAST) \
 			-device virtio-net-device,netdev=net0,mac=$$mac \
-			> $(LOGS_DIR)/vm$$i.log 2>&1 & \
+			> $(LOGS_DIR)/$(2)/vm$$i.log 2>&1 & \
 	done
-	@echo ">>> Rodando ($(TEST_DURATION)s)..."
-	@sleep $(TEST_DURATION)
+endef
+
+# =============================================================================
+# T1 — Cobertura máxima: 24 VMs × 10 msgs (latency)
+#
+# Objetivo: verificar que as 4 RSUs atendem todos os 20 veículos
+#           ao mesmo tempo sem perder mensagens.
+# Critério: ≥18/20 veículos recebem ao menos 1 RSP das RSUs.
+# =============================================================================
+test-T1: build-riscv kernel
+	@$(MAKE) _pack-T1
+	@echo ""
+	@echo "╔══════════════════════════════════════════════════════════════╗"
+	@echo "║  T1 — Cobertura Máxima                                       ║"
+	@echo "║  $(T1_VMS) VMs × $(T1_MSGS) msgs | mode=$(T1_MODE) | $(T1_DURATION)s               ║"
+	@echo "╚══════════════════════════════════════════════════════════════╝"
+	$(call _launch_vms,$(T1_VMS),T1)
+	@echo "  VMs iniciadas. Aguardando $(T1_DURATION)s..."
+	@sleep $(T1_DURATION)
 	@$(MAKE) kill
 	@sleep 2
-	@echo ""
-	@echo "=== Resultados ==="
-	@for i in $$(seq 1 $(NUM_VMS)); do \
-		echo "--- VM$$i ---"; \
-		grep -aE "KernelModule|QuadrantTest|SpatialSync|Latencia" \
-			$(LOGS_DIR)/vm$$i.log 2>/dev/null | head -20 || echo "  sem dados"; \
-	done
-	@echo "✓ logs em $(LOGS_DIR)/"
+	@bash scripts/analyze_logs.sh "$(LOGS_DIR)/T1" "T1_cobertura_maxima"
 
+# =============================================================================
+# T2 — Stress de throughput: 6 VMs × 200 msgs (latency)
+#
+# Objetivo: validar que a latência se mantém estável sob alta taxa de
+#           mensagens contínuas (200 msgs × 500ms = 100s de transmissão).
+# Critério: latência média < 50ms para cada veículo (VMs 5-6).
+# =============================================================================
+test-T2: build-riscv kernel
+	@$(MAKE) _pack-T2
+	@echo ""
+	@echo "╔══════════════════════════════════════════════════════════════╗"
+	@echo "║  T2 — Stress de Throughput                                   ║"
+	@echo "║  $(T2_VMS) VMs × $(T2_MSGS) msgs | mode=$(T2_MODE) | $(T2_DURATION)s              ║"
+	@echo "╚══════════════════════════════════════════════════════════════╝"
+	$(call _launch_vms,$(T2_VMS),T2)
+	@echo "  VMs iniciadas. Aguardando $(T2_DURATION)s..."
+	@sleep $(T2_DURATION)
+	@$(MAKE) kill
+	@sleep 2
+	@bash scripts/analyze_logs.sh "$(LOGS_DIR)/T2" "T2_stress_throughput"
+
+# =============================================================================
+# T3 — PubSub em escala: 24 VMs × 40 msgs (pubsub)
+#
+# Objetivo: validar o P5 — todos os veículos enviam Interest e recebem
+#           ResponseMsg de POSITION e QUADRANT das RSUs.
+# Critério: ≥15/20 veículos recebem POSITION e ≥10/20 recebem QUADRANT.
+# =============================================================================
+test-T3: build-riscv kernel
+	@$(MAKE) _pack-T3
+	@echo ""
+	@echo "╔══════════════════════════════════════════════════════════════╗"
+	@echo "║  T3 — PubSub em Escala (P5)                                  ║"
+	@echo "║  $(T3_VMS) VMs × $(T3_MSGS) msgs | mode=$(T3_MODE) | $(T3_DURATION)s               ║"
+	@echo "╚══════════════════════════════════════════════════════════════╝"
+	$(call _launch_vms,$(T3_VMS),T3)
+	@echo "  VMs iniciadas. Aguardando $(T3_DURATION)s..."
+	@sleep $(T3_DURATION)
+	@$(MAKE) kill
+	@sleep 2
+	@bash scripts/analyze_logs.sh "$(LOGS_DIR)/T3" "T3_pubsub_escala"
+
+# =============================================================================
+# test-all — roda T1 + T2 + T3 em sequência
+# =============================================================================
+test-all: build build-riscv kernel
+	@echo ""
+	@echo "================================================================"
+	@echo "  SO2 Grupo A6 — Suite Completa de Testes"
+	@echo "  $(shell date '+%Y-%m-%d %H:%M:%S')"
+	@echo "================================================================"
+	@$(MAKE) test-T1
+	@$(MAKE) test-T2
+	@$(MAKE) test-T3
+	@echo ""
+	@echo "================================================================"
+	@echo "  Suite concluída. CSV acumulativo: $(RESULTS_DIR)/summary.csv"
+	@echo "  Relatórios:  $(RESULTS_DIR)/"
+	@echo "================================================================"
+
+# =============================================================================
+# analyze — reanálise de logs já existentes sem rodar VMs
+# Uso: make analyze LOGS=logs/T1 NAME=T1_rerun
+# =============================================================================
+analyze:
+	@bash scripts/analyze_logs.sh "$(LOGS)" "$(NAME)"
+
+# =============================================================================
+# kill / clean
+# =============================================================================
 kill:
 	@killall qemu-system-riscv64 2>/dev/null || true
 	@echo "✓ VMs encerradas"
 
 clean:
-	rm -f $(APP) $(APP_RISCV) $(INITRAMFS_OUT)
+	rm -f $(APP) $(APP_RISCV)
+	rm -f $(INITRAMFS_OUT)
 	rm -f kernel/so2_location.ko kernel/*.o kernel/*.mod kernel/*.mod.c
 	rm -f kernel/modules.order kernel/Module.symvers
-	rm -rf arquivos-qemu/tmp $(LOGS_DIR)
-	rm -f /tmp/initramfs_so2.cpio
+	rm -rf arquivos-qemu/tmp
+	rm -rf $(LOGS_DIR) $(RESULTS_DIR)
+	rm -f /tmp/initramfs_so2.cpio /tmp/initramfs_output_*.cpio
 	@echo "✓ limpeza concluída"
+	@echo "  PRESERVADOS: arquivos-qemu/Image e arquivos-qemu/initramfs.cpio"

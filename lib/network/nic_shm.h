@@ -2,7 +2,6 @@
 
 #include "nic.h"
 #include "../../app/spatial.h"
-#include "../../app/spatial.h"
 #include <thread>
 #include <atomic>
 

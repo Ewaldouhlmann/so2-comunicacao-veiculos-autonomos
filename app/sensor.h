@@ -1,6 +1,7 @@
 #pragma once
 #include "spatial.h"
 #include "vehicle.h"
+#include "smart_data.h"
 #include "../lib/time/clock_manager.h"
 #include <cstdio>
 #include <cstring>
@@ -36,6 +37,7 @@ public:
         }
     };
 
+    // ── modo latency (P4) ────────────────────────────────────────────────────
     static void run(Vehicle::Communicator_t& comm, int vm_id,
                     int num_msgs, std::atomic<bool>& running)
     {
@@ -97,5 +99,60 @@ public:
         producer.join();
         printf("[Sensor VM%d] fim: %d enviados %d RSP\n",vm_id,(int)sent,(int)rsps);
         stats.print(vm_id);
+    }
+
+    // ── modo pubsub (P5) ─────────────────────────────────────────────────────
+    // Veículo é CONSUMER: pede POSITION e QUADRANT das RSUs periodicamente
+    static void run_pubsub(Vehicle::Communicator_t& comm, int vm_id,
+                           int duration_s, std::atomic<bool>& running)
+    {
+        printf("[Sensor-PubSub VM%d] iniciando como CONSUMER...\n", vm_id);
+        fflush(stdout);
+
+        // Escalonamento: cada veículo espera um pouco antes de subscrever
+        // para não inundar a rede no mesmo instante
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(300 + (vm_id - 5) * 50));
+
+        // Subscreve POSITION a cada 1s
+        SmartData sd_pos(TEDSType::POSITION, SmartData::Role::CONSUMER, comm);
+        sd_pos.subscribe(1'000'000);  // 1s em microsegundos
+
+        // Subscreve QUADRANT a cada 2s
+        SmartData sd_quad(TEDSType::QUADRANT, SmartData::Role::CONSUMER, comm);
+        sd_quad.subscribe(2'000'000);
+
+        auto deadline = std::chrono::steady_clock::now()
+                      + std::chrono::seconds(duration_s);
+
+        int pos_count = 0, quad_count = 0;
+
+        while (running && std::chrono::steady_clock::now() < deadline) {
+            ResponseMsg r{};
+
+            if (sd_pos.get(r, 1500)) {
+                int32_t x=0, y=0;
+                response_get_position(r, x, y);
+                printf("[PubSub VM%d] POSITION recebida: pos=(%d,%d)\n",
+                       vm_id, x, y);
+                fflush(stdout);
+                pos_count++;
+            }
+
+            if (sd_quad.get(r, 500)) {
+                printf("[PubSub VM%d] QUADRANT recebido: quad=%s\n",
+                       vm_id, response_get_quadrant(r));
+                fflush(stdout);
+                quad_count++;
+            }
+        }
+
+        sd_pos.stop();
+        sd_quad.stop();
+
+        printf("[PubSub VM%d] fim: %d POSITION + %d QUADRANT recebidos\n",
+               vm_id, pos_count, quad_count);
+        fflush(stdout);
+        running = false;
     }
 };

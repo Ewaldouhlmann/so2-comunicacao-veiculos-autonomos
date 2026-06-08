@@ -2,6 +2,12 @@
  * main.cpp — INE5424 SO2 / 2026-1 — Grupo A6
  * VMs 1-4  → RCU (Road Control Unit / RSU)
  * VMs 5-24 → LocationSensor (veículo)
+ *
+ * Modos:
+ *   latency  — P4: LOC broadcast + RSP unicast, coleta latência
+ *   pubsub   — P5: Interest/Response time-triggered (TEDSType)
+ *   full     — latency + pubsub
+ *   ptp      — só fase PTP (60s)
  */
 #include "vehicle.h"
 #include "rcu.h"
@@ -65,8 +71,9 @@ int main(int argc, char* argv[]) {
 
     quadrant_test(vm_id, ix, iy);
 
-    bool do_ptp     = strcmp(mode_str,"ptp")==0  || strcmp(mode_str,"full")==0;
+    bool do_ptp     = strcmp(mode_str,"ptp")==0    || strcmp(mode_str,"full")==0;
     bool do_latency = strcmp(mode_str,"latency")==0 || strcmp(mode_str,"full")==0;
+    bool do_pubsub  = strcmp(mode_str,"pubsub")==0  || strcmp(mode_str,"full")==0;
 
     if (do_ptp) {
         printf("[VM%d] === FASE PTP (60s) ===\n",vm_id); fflush(stdout);
@@ -74,9 +81,21 @@ int main(int argc, char* argv[]) {
         printf("[VM%d] === PTP concluido ===\n",vm_id); fflush(stdout);
     }
     if (do_latency) {
-        printf("[VM%d] === FASE %s ===\n",vm_id,is_rsu?"RCU":"SENSOR"); fflush(stdout);
+        printf("[VM%d] === FASE %s (latency) ===\n",vm_id,is_rsu?"RCU":"SENSOR");
+        fflush(stdout);
         if (is_rsu) RCU::run(comm,vm_id,g_running);
         else        LocationSensor::run(comm,vm_id,num_msgs,g_running);
+        // reseta g_running para a fase pubsub se vier depois
+        if (do_pubsub) g_running = true;
+    }
+    if (do_pubsub) {
+        printf("[VM%d] === FASE %s (pubsub) ===\n",vm_id,is_rsu?"RCU-PRODUCER":"SENSOR-CONSUMER");
+        fflush(stdout);
+        // duração da fase pubsub = num_msgs * 0.5s (mesma granularidade do latency)
+        int duration_s = (num_msgs > 0) ? (num_msgs / 2) : 20;
+        if (duration_s < 10) duration_s = 10;
+        if (is_rsu) RCU::run_pubsub(comm,vm_id,g_running);
+        else        LocationSensor::run_pubsub(comm,vm_id,duration_s,g_running);
     }
     return 0;
 }

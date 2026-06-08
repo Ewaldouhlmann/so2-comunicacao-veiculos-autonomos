@@ -1,6 +1,7 @@
 #pragma once
 #include "spatial.h"
 #include "vehicle.h"
+#include "smart_data.h"
 #include <cstdio>
 #include <cstring>
 #include <atomic>
@@ -15,6 +16,7 @@ public:
         }
     }
 
+    // ── modo latency (P4) ────────────────────────────────────────────────────
     static void run(Vehicle::Communicator_t& comm, int vm_id,
                     std::atomic<bool>& running)
     {
@@ -58,5 +60,54 @@ public:
             }
         }
         printf("[RCU VM%d] encerrado (%d msgs)\n", vm_id, msgs);
+    }
+
+    // ── modo pubsub (P5) ─────────────────────────────────────────────────────
+    // RSU é PRODUCER: responde periodicamente com sua posição e quadrante
+    static void run_pubsub(Vehicle::Communicator_t& comm, int vm_id,
+                           std::atomic<bool>& running)
+    {
+        printf("[RCU-PubSub VM%d/quad=%s] iniciando como PRODUCER...\n",
+               vm_id, quad_label(vm_id));
+        fflush(stdout);
+
+        // PRODUCER de POSITION
+        SmartData sd_pos(TEDSType::POSITION, SmartData::Role::PRODUCER, comm);
+        sd_pos.set_producer([&comm, vm_id]() -> ResponseMsg {
+            Origin self{};
+            memcpy(self.mac, comm.address().bytes, 6);
+            LocationManager::read(&self.x, &self.y);
+            ResponseMsg r{};
+            response_set_position(r, self.x, self.y);
+            printf("[RCU-PubSub VM%d] POSITION response pos=(%d,%d)\n",
+                   vm_id, self.x, self.y);
+            fflush(stdout);
+            return r;
+        });
+
+        // PRODUCER de QUADRANT
+        SmartData sd_quad(TEDSType::QUADRANT, SmartData::Role::PRODUCER, comm);
+        sd_quad.set_producer([vm_id]() -> ResponseMsg {
+            ResponseMsg r{};
+            response_set_quadrant(r, quad_label(vm_id));
+            printf("[RCU-PubSub VM%d] QUADRANT response quad=%s\n",
+                   vm_id, quad_label(vm_id));
+            fflush(stdout);
+            return r;
+        });
+
+        sd_pos.start();
+        sd_quad.start();
+
+        printf("[RCU-PubSub VM%d] aguardando Interests...\n", vm_id);
+        fflush(stdout);
+
+        while (running) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+
+        sd_pos.stop();
+        sd_quad.stop();
+        printf("[RCU-PubSub VM%d] encerrado\n", vm_id);
     }
 };

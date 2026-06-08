@@ -4,7 +4,6 @@
 build/
 *.a
 
-app
 app_bin
 app_local
 app_riscv

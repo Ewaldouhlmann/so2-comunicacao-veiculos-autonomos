@@ -78,3 +78,18 @@ inline void response_set_velocity(ResponseMsg& r, float mps) {
 inline float response_get_velocity(const ResponseMsg& r) {
     float v; memcpy(&v, r.value, 4); return v;
 }
+
+// ── Nome legível do tipo para logs ────────────────────────────────────────────
+
+inline const char* teds_type_name(TEDSType t) {
+    switch (t) {
+        case TEDSType::POSITION: return "POSITION";
+        case TEDSType::QUADRANT: return "QUADRANT";
+        case TEDSType::VELOCITY: return "VELOCITY";
+        default:                 return "UNKNOWN";
+    }
+}
+
+inline const char* teds_type_name(uint32_t raw) {
+    return teds_type_name(static_cast<TEDSType>(raw));
+}

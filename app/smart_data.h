@@ -122,8 +122,8 @@ private:
         msg.set_origin(self);
         _comm.send(&msg);
 
-        printf("[SmartData CONSUMER VM%d] Interest type=0x%08X period=%llu us\n",
-               _vm_id(), static_cast<uint32_t>(_type),
+        printf("[SmartData CONSUMER VM%d] Interest type=%s period=%llu us\n",
+               _vm_id(), teds_type_name(_type),
                (unsigned long long)_period_us);
         fflush(stdout);
     }
@@ -141,8 +141,8 @@ private:
         msg.set_origin(self);
         _comm.send(&msg);
 
-        printf("[SmartData PRODUCER VM%d] Response type=0x%08X\n",
-               _vm_id(), static_cast<uint32_t>(_type));
+        printf("[SmartData PRODUCER VM%d] Response type=%s\n",
+               _vm_id(), teds_type_name(_type));
         fflush(stdout);
     }
 
@@ -174,8 +174,8 @@ private:
             } else if (_role == Role::CONSUMER && msg.size() == sizeof(ResponseMsg)) {
                 // Recebeu Response
                 const ResponseMsg* rm = static_cast<const ResponseMsg*>(msg.data());
-                printf("[SmartData CONSUMER VM%d] Response de VM%d type=0x%08X\n",
-                       _vm_id(), (int)src_mac.bytes[4], rm->type);
+                printf("[SmartData CONSUMER VM%d] Response de VM%d type=%s\n",
+                       _vm_id(), (int)src_mac.bytes[4], teds_type_name(rm->type));
                 fflush(stdout);
 
                 std::lock_guard<std::mutex> lk(_mu);

@@ -102,17 +102,40 @@ public:
     }
 
     // ── modo pubsub (P5) ─────────────────────────────────────────────────────
-    // Veículo é CONSUMER: pede POSITION e QUADRANT das RSUs periodicamente
+    // Veículo é CONSUMER de POSITION/QUADRANT (RSUs) e PRODUCER de VELOCITY
     static void run_pubsub(Vehicle::Communicator_t& comm, int vm_id,
                            int duration_s, std::atomic<bool>& running)
     {
-        printf("[Sensor-PubSub VM%d] iniciando como CONSUMER...\n", vm_id);
+        printf("[Sensor-PubSub VM%d] iniciando como CONSUMER+PRODUCER...\n", vm_id);
         fflush(stdout);
 
         // Escalonamento: cada veículo espera um pouco antes de subscrever
         // para não inundar a rede no mesmo instante
         std::this_thread::sleep_for(
             std::chrono::milliseconds(300 + (vm_id - 5) * 50));
+
+        // PRODUCER de VELOCITY: dois reads de /proc/so2_location separados
+        // por 500ms (coincide com o período do timer do kernel). Velocidade em m/s.
+        SmartData sd_vel(TEDSType::VELOCITY, SmartData::Role::PRODUCER, comm);
+        sd_vel.set_producer([vm_id]() -> ResponseMsg {
+            int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+            LocationManager::read(&x0, &y0);
+            uint64_t t0 = ClockManager::instance().now_us();
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            LocationManager::read(&x1, &y1);
+            uint64_t t1 = ClockManager::instance().now_us();
+            double dx = x1 - x0, dy = y1 - y0;
+            double dt_s = (t1 - t0) / 1e6;
+            float v = (dt_s > 0.0) ? (float)(std::sqrt(dx*dx + dy*dy) / dt_s)
+                                   : 0.0f;
+            printf("[PubSub-VELOCITY VM%d] speed=%.2f m/s dp=(%d,%d)\n",
+                   vm_id, v, x1 - x0, y1 - y0);
+            fflush(stdout);
+            ResponseMsg r{};
+            response_set_velocity(r, v);
+            return r;
+        });
+        sd_vel.start();
 
         // Subscreve POSITION a cada 1s
         SmartData sd_pos(TEDSType::POSITION, SmartData::Role::CONSUMER, comm);
@@ -147,6 +170,7 @@ public:
             }
         }
 
+        sd_vel.stop();
         sd_pos.stop();
         sd_quad.stop();
 

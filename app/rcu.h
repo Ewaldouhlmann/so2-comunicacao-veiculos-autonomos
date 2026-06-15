@@ -63,11 +63,11 @@ public:
     }
 
     // ── modo pubsub (P5) ─────────────────────────────────────────────────────
-    // RSU é PRODUCER: responde periodicamente com sua posição e quadrante
+    // RSU é PRODUCER de POSITION/QUADRANT e CONSUMER de VELOCITY dos veículos
     static void run_pubsub(Vehicle::Communicator_t& comm, int vm_id,
                            std::atomic<bool>& running)
     {
-        printf("[RCU-PubSub VM%d/quad=%s] iniciando como PRODUCER...\n",
+        printf("[RCU-PubSub VM%d/quad=%s] iniciando como PRODUCER+CONSUMER...\n",
                vm_id, quad_label(vm_id));
         fflush(stdout);
 
@@ -96,18 +96,32 @@ public:
             return r;
         });
 
+        // CONSUMER de VELOCITY: pede velocidade dos veículos do quadrante a cada 2s.
+        // O Interest em broadcast faz com que os veículos no mesmo quadrante
+        // comecem a calcular e enviar sua velocidade periodicamente.
+        SmartData sd_vel(TEDSType::VELOCITY, SmartData::Role::CONSUMER, comm);
+        sd_vel.subscribe(2'000'000);  // 2s em microsegundos
+
         sd_pos.start();
         sd_quad.start();
 
-        printf("[RCU-PubSub VM%d] aguardando Interests...\n", vm_id);
+        printf("[RCU-PubSub VM%d] aguardando Interests e coletando VELOCITY...\n", vm_id);
         fflush(stdout);
 
+        int vel_count = 0;
         while (running) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            ResponseMsg r{};
+            if (sd_vel.get(r, 200)) {
+                float v = response_get_velocity(r);
+                printf("[RCU-PubSub VM%d] VELOCITY recebida: %.2f m/s\n", vm_id, v);
+                fflush(stdout);
+                vel_count++;
+            }
         }
 
+        sd_vel.stop();
         sd_pos.stop();
         sd_quad.stop();
-        printf("[RCU-PubSub VM%d] encerrado\n", vm_id);
+        printf("[RCU-PubSub VM%d] encerrado (%d VELOCITY recebidas)\n", vm_id, vel_count);
     }
 };

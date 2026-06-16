@@ -18,9 +18,9 @@
 
 CXX       := g++
 CXX_RISCV := riscv64-linux-gnu-g++
-CXXFLAGS  := -std=c++17 -Wall -Wextra -w -pthread \
+CXXFLAGS  := -std=c++20 -Wall -Wextra -w -pthread \
              -Ilib/core -Ilib/network -Ilib/protocol -Ilib/time -Iapp
-CXXFLAGS_RISCV := -std=c++17 -static -w -pthread \
+CXXFLAGS_RISCV := -std=c++20 -static -w -pthread \
              -Ilib/core -Ilib/network -Ilib/protocol -Ilib/time -Iapp
 
 SRCS := src/ethernet.cpp \

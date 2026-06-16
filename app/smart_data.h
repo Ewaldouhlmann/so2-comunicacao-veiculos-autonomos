@@ -8,35 +8,23 @@
 #include <functional>
 #include <mutex>
 #include <map>
+#include <vector>
+#include <algorithm>
 #include <string>
 #include <cstdio>
 #include <cstring>
 
 // ── SmartData ─────────────────────────────────────────────────────────────────
 //
-// Abstração publish-subscribe sobre o Communicator existente.
+// PRODUCER — recebe Interests do tipo registrado, rastreia consumers por MAC,
+//            deduplica reenvios do mesmo consumer, dispara _response_thread única.
 //
-// PRODUCER — recebe Interests do tipo registrado, rastreia consumers por MAC
-//            (deduplica reenvios do mesmo consumer), dispara thread periódica
-//            única e envia Responses em broadcast com o menor período pedido.
+// CONSUMER — envia Interest em broadcast, re-envia a cada period×2 para
+//            renovar TTL, coleta Responses via get().
 //
-//   SmartData sd(TEDSType::POSITION, SmartData::Role::PRODUCER, comm);
-//   sd.set_producer([]() {
-//       ResponseMsg r{}; response_set_position(r, x, y); return r;
-//   });
-//   sd.start();
-//
-// CONSUMER — envia Interest em broadcast, coleta Responses via get().
-//
-//   SmartData sd(TEDSType::POSITION, SmartData::Role::CONSUMER, comm);
-//   sd.subscribe(1'000'000);  // quer respostas a cada 1s
-//   ResponseMsg r;
-//   while (sd.get(r, 3000)) { /* usa r */ }
-//
-// Nota: usa o mesmo Communicator (porta 5000) que o resto da aplicação.
-// Interest e Response são distinguidos pelos primeiros 4 bytes do payload
-// (TEDSType): se o tamanho bater com InterestMsg → Interest; se bater com
-// ResponseMsg → Response.
+// Todos os SmartData de um processo compartilham UM único thread de recepção
+// (PubSub bus) para evitar que múltiplos threads compitam pelo mesmo socket e
+// percam pacotes de tipos diferentes.
 
 class SmartData {
 public:
@@ -49,23 +37,28 @@ public:
 
     // ── PRODUCER API ──────────────────────────────────────────────────────────
 
-    // Callback que gera o valor atual — chamado a cada período
     void set_producer(std::function<ResponseMsg()> fn) { _producer_fn = fn; }
 
-    // Inicia escuta de Interests
     void start() {
         _running = true;
-        _listen_thread = std::thread(&SmartData::_listen_loop, this);
+        printf("[SmartData VM%d] %s PRODUCER registered\n",
+               _vm_id(), teds_type_name(_type));
+        fflush(stdout);
+        _bus_attach();
     }
 
     // ── CONSUMER API ─────────────────────────────────────────────────────────
 
-    // Envia Interest e começa a coletar Responses
+    // Envia Interest, re-envia a cada period_us×2 para renovar TTL no PRODUCER.
     void subscribe(uint64_t period_us) {
         _period_us = period_us;
         _running   = true;
+        printf("[SmartData VM%d] %s CONSUMER registered\n",
+               _vm_id(), teds_type_name(_type));
+        fflush(stdout);
         _send_interest();
-        _listen_thread = std::thread(&SmartData::_listen_loop, this);
+        _resend_thread = std::thread(&SmartData::_resend_loop, this);
+        _bus_attach();
     }
 
     // Bloqueia até receber uma Response ou timeout (ms). Retorna false se timeout.
@@ -87,12 +80,12 @@ public:
     }
 
     void stop() {
-        // CONSUMER avisa os PRODUCERs antes de encerrar
         if (_role == Role::CONSUMER && _running)
             _send_cancel();
         _running = false;
         _active_period_us = 0;
-        if (_listen_thread.joinable())   _listen_thread.join();
+        _bus_detach();
+        if (_resend_thread.joinable())   _resend_thread.join();
         if (_response_thread.joinable()) _response_thread.join();
     }
 
@@ -105,25 +98,72 @@ private:
 
     std::atomic<bool>     _running{false};
     std::atomic<uint64_t> _active_period_us{0};
-    std::thread           _listen_thread;
     std::thread           _response_thread;
+    std::thread           _resend_thread;
 
     std::mutex  _mu;
     ResponseMsg _last_response{};
     bool        _has_response{false};
 
-    // ── Rastreamento de consumers (PRODUCER only) ─────────────────────────────
-    // Chave: string MAC ("02:00:00:00:0a:00")
     struct ConsumerState {
         uint64_t period_us;
         std::chrono::steady_clock::time_point last_seen;
     };
-    std::mutex                          _consumers_mu;
+    std::mutex                           _consumers_mu;
     std::map<std::string, ConsumerState> _consumers;
+
+    // ── PubSub bus: um único thread de recepção compartilhado por processo ───
+    // Evita que múltiplos _listen_threads compitam pelo mesmo socket e descartem
+    // pacotes de outros tipos.
+    static inline std::mutex                                    _s_mu{};
+    static inline Vehicle::Communicator_t*                      _s_comm{nullptr};
+    static inline std::atomic<bool>                             _s_running{false};
+    static inline int                                           _s_refcount{0};
+    static inline std::map<uint32_t, std::vector<SmartData*>>  _s_handlers{};
+
+    void _bus_attach() {
+        std::lock_guard<std::mutex> lk(_s_mu);
+        _s_comm = &_comm;
+        _s_handlers[static_cast<uint32_t>(_type)].push_back(this);
+        _s_refcount++;
+        if (!_s_running.exchange(true)) {
+            std::thread(&SmartData::_s_recv_loop).detach();
+        }
+    }
+
+    void _bus_detach() {
+        std::lock_guard<std::mutex> lk(_s_mu);
+        auto& vec = _s_handlers[static_cast<uint32_t>(_type)];
+        vec.erase(std::remove(vec.begin(), vec.end(), this), vec.end());
+        if (--_s_refcount == 0)
+            _s_running = false;
+    }
+
+    // Thread compartilhado: recebe UMA vez e despacha para o handler correto.
+    static void _s_recv_loop() {
+        while (_s_running) {
+            Message msg;
+            Ethernet::Address src_mac;
+            if (!_s_comm || _s_comm->receive(&src_mac, &msg) <= 0) continue;
+            if (msg.size() < 4) continue;
+
+            uint32_t type_raw;
+            memcpy(&type_raw, msg.data(), 4);
+
+            std::vector<SmartData*> targets;
+            {
+                std::lock_guard<std::mutex> lk(_s_mu);
+                auto it = _s_handlers.find(type_raw);
+                if (it != _s_handlers.end())
+                    targets = it->second;  // snapshot — não segura o lock durante dispatch
+            }
+            for (auto* sd : targets)
+                sd->_handle(src_mac, msg);
+        }
+    }
 
     int _vm_id() const { return (int)_comm.address().bytes[4]; }
 
-    // ── Helpers de MAC ────────────────────────────────────────────────────────
     static std::string _mac_key(const Ethernet::Address& addr) {
         char buf[18];
         snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
@@ -153,12 +193,10 @@ private:
     }
 
     // ── Envio de Cancel ───────────────────────────────────────────────────────
-    // Igual ao Interest mas com period=0 — sinaliza ao PRODUCER para remover
-    // este consumer do mapa e parar de enviar Responses para ele.
     void _send_cancel() {
         CancelMsg cm{};
         cm.type   = static_cast<uint32_t>(_type);
-        cm.period = 0;  // período zero = cancelamento
+        cm.period = 0;
 
         Message msg(&cm, sizeof(cm));
         msg.set_timestamp();
@@ -186,97 +224,103 @@ private:
         msg.set_origin(self);
         _comm.send(&msg);
 
-        printf("[SmartData PRODUCER VM%d] Response type=%s\n",
+        printf("[SmartData PRODUCER VM%d] %s response sent\n",
                _vm_id(), teds_type_name(_type));
         fflush(stdout);
     }
 
-    // ── Loop de escuta (roda em _listen_thread) ───────────────────────────────
-    void _listen_loop() {
+    // ── Re-envio de Interest (CONSUMER, roda em _resend_thread) ──────────────
+    // Re-envia a cada period_us×2 — margem segura contra o TTL de 3×period
+    // no PRODUCER. O PRODUCER deduplica esses re-envios sem criar threads extras.
+    void _resend_loop() {
+        auto next = std::chrono::steady_clock::now()
+                  + std::chrono::microseconds(_period_us * 2);
         while (_running) {
-            Message msg;
-            Ethernet::Address src_mac;
-            if (_comm.receive(&src_mac, &msg) <= 0) continue;
-            if (src_mac.bytes[4] == _comm.address().bytes[4]) continue; // próprio
-            if (msg.size() < sizeof(InterestMsg)) continue;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!_running) break;
+            if (std::chrono::steady_clock::now() >= next) {
+                _send_interest();
+                next = std::chrono::steady_clock::now()
+                     + std::chrono::microseconds(_period_us * 2);
+            }
+        }
+    }
 
-            uint32_t type_raw;
-            memcpy(&type_raw, msg.data(), 4);
-            if (type_raw != static_cast<uint32_t>(_type)) continue; // outro tipo
+    // ── Dispatch de mensagem recebida (chamado pelo bus thread) ──────────────
+    void _handle(const Ethernet::Address& src_mac, const Message& msg) {
+        if (src_mac.bytes[4] == _comm.address().bytes[4]) return; // próprio
+        if (msg.size() < sizeof(InterestMsg)) return;
 
-            if (_role == Role::PRODUCER && msg.size() == sizeof(InterestMsg)) {
-                const InterestMsg* im = static_cast<const InterestMsg*>(msg.data());
-                uint64_t period = im->period;
-                std::string key = _mac_key(src_mac);
+        if (_role == Role::PRODUCER && msg.size() == sizeof(InterestMsg)) {
+            const InterestMsg* im = static_cast<const InterestMsg*>(msg.data());
+            uint64_t period = im->period;
+            std::string key = _mac_key(src_mac);
 
-                // ── Cancel: period==0 ─────────────────────────────────────────
-                if (period == 0) {
-                    std::lock_guard<std::mutex> lk(_consumers_mu);
-                    if (_consumers.erase(key)) {
-                        printf("[SmartData PRODUCER VM%d] Cancel de VM%d"
-                               " — removido (consumers restantes: %zu)\n",
-                               _vm_id(), (int)src_mac.bytes[4], _consumers.size());
-                        // Recalcula período mínimo; se vazio, para respostas
-                        uint64_t min_p = 0;
-                        for (auto& [k, s] : _consumers)
-                            if (!min_p || s.period_us < min_p) min_p = s.period_us;
-                        _active_period_us.store(min_p); // 0 = para _response_loop
-                    }
-                    fflush(stdout);
-                    continue;
-                }
-
-                // ── Interest normal: period>0 ─────────────────────────────────
-                {
-                    std::lock_guard<std::mutex> lk(_consumers_mu);
-
-                    auto it = _consumers.find(key);
-                    bool is_new = (it == _consumers.end());
-
-                    // Dedup: mesmo consumer, mesmo período, visto recentemente
-                    if (!is_new && it->second.period_us == period) {
-                        it->second.last_seen = std::chrono::steady_clock::now();
-                        printf("[SmartData PRODUCER VM%d] Interest DUPLICADO de VM%d"
-                               " (period=%llu us) — apenas renova TTL\n",
-                               _vm_id(), (int)src_mac.bytes[4],
-                               (unsigned long long)period);
-                        fflush(stdout);
-                        continue;
-                    }
-
-                    _consumers[key] = { period, std::chrono::steady_clock::now() };
-
-                    printf("[SmartData PRODUCER VM%d] Interest %s de VM%d"
-                           " period=%llu us (total consumers: %zu)\n",
-                           _vm_id(),
-                           is_new ? "NOVO" : "ATUALIZADO",
-                           (int)src_mac.bytes[4],
-                           (unsigned long long)period,
-                           _consumers.size());
-                    fflush(stdout);
-
-                    // Recalcula período mínimo entre todos os consumers
-                    uint64_t min_period = period;
+            if (period == 0) {
+                std::lock_guard<std::mutex> lk(_consumers_mu);
+                if (_consumers.erase(key)) {
+                    printf("[SmartData PRODUCER VM%d] Interest cancelled from VM%d"
+                           " (consumers restantes: %zu)\n",
+                           _vm_id(), (int)src_mac.bytes[4], _consumers.size());
+                    uint64_t min_p = 0;
                     for (auto& [k, s] : _consumers)
-                        if (s.period_us < min_period) min_period = s.period_us;
-                    _active_period_us.store(min_period);
+                        if (!min_p || s.period_us < min_p) min_p = s.period_us;
+                    _active_period_us.store(min_p);
+                }
+                fflush(stdout);
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(_consumers_mu);
+
+                auto it = _consumers.find(key);
+                bool is_new = (it == _consumers.end());
+
+                if (!is_new && it->second.period_us == period) {
+                    it->second.last_seen = std::chrono::steady_clock::now();
+                    printf("[SmartData PRODUCER VM%d] Interest deduplicated from VM%d"
+                           " (type=%s period=%llu us)\n",
+                           _vm_id(), (int)src_mac.bytes[4],
+                           teds_type_name(_type),
+                           (unsigned long long)period);
+                    fflush(stdout);
+                    return;
                 }
 
-                // Garante que a thread de resposta está rodando (cria apenas uma vez)
-                if (!_response_thread.joinable())
-                    _response_thread = std::thread(&SmartData::_response_loop, this);
+                _consumers[key] = { period, std::chrono::steady_clock::now() };
 
-            } else if (_role == Role::CONSUMER && msg.size() == sizeof(ResponseMsg)) {
-                // Recebeu Response
-                const ResponseMsg* rm = static_cast<const ResponseMsg*>(msg.data());
-                printf("[SmartData CONSUMER VM%d] Response de VM%d type=%s\n",
-                       _vm_id(), (int)src_mac.bytes[4], teds_type_name(rm->type));
+                printf("[SmartData PRODUCER VM%d] Interest %s de VM%d"
+                       " period=%llu us (total consumers: %zu)\n",
+                       _vm_id(),
+                       is_new ? "NOVO" : "ATUALIZADO",
+                       (int)src_mac.bytes[4],
+                       (unsigned long long)period,
+                       _consumers.size());
                 fflush(stdout);
 
-                std::lock_guard<std::mutex> lk(_mu);
-                _last_response = *rm;
-                _has_response  = true;
+                uint64_t min_period = period;
+                for (auto& [k, s] : _consumers)
+                    if (s.period_us < min_period) min_period = s.period_us;
+                _active_period_us.store(min_period);
             }
+
+            if (!_response_thread.joinable())
+                _response_thread = std::thread(&SmartData::_response_loop, this);
+
+        } else if (_role == Role::CONSUMER && msg.size() == sizeof(ResponseMsg)) {
+            const ResponseMsg* rm = static_cast<const ResponseMsg*>(msg.data());
+            printf("[SmartData CONSUMER VM%d] Response de VM%d type=%s\n",
+                   _vm_id(), (int)src_mac.bytes[4], teds_type_name(rm->type));
+            printf("[SmartData CONSUMER VM%d] %s received from VM%d\n",
+                   _vm_id(),
+                   teds_type_name(static_cast<TEDSType>(rm->type)),
+                   (int)src_mac.bytes[4]);
+            fflush(stdout);
+
+            std::lock_guard<std::mutex> lk(_mu);
+            _last_response = *rm;
+            _has_response  = true;
         }
     }
 
@@ -291,10 +335,6 @@ private:
             auto period = std::chrono::microseconds(_active_period_us.load());
             std::this_thread::sleep_for(period);
 
-            // ── Expiração por TTL (fallback para quando Cancel não chega) ────
-            // Remove consumers que não renovaram o Interest em 3 × período.
-            // Isso cobre o caso em que o veículo mudou de quadrante e o NIC
-            // filtrou tanto o Cancel quanto os Interests futuros.
             {
                 std::lock_guard<std::mutex> lk(_consumers_mu);
                 auto now = std::chrono::steady_clock::now();
@@ -310,11 +350,10 @@ private:
                         ++it;
                     }
                 }
-                // Recalcula período mínimo após remoções
                 uint64_t min_p = 0;
                 for (auto& [k, s] : _consumers)
                     if (!min_p || s.period_us < min_p) min_p = s.period_us;
-                _active_period_us.store(min_p); // 0 se mapa vazio → para o loop
+                _active_period_us.store(min_p);
             }
         }
 

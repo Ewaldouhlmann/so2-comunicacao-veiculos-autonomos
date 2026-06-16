@@ -7,6 +7,8 @@
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <map>
+#include <string>
 #include <cstdio>
 #include <cstring>
 
@@ -14,8 +16,9 @@
 //
 // Abstração publish-subscribe sobre o Communicator existente.
 //
-// PRODUCER — recebe Interests do tipo registrado, dispara thread periódica,
-//            envia Responses em broadcast conforme o período pedido.
+// PRODUCER — recebe Interests do tipo registrado, rastreia consumers por MAC
+//            (deduplica reenvios do mesmo consumer), dispara thread periódica
+//            única e envia Responses em broadcast com o menor período pedido.
 //
 //   SmartData sd(TEDSType::POSITION, SmartData::Role::PRODUCER, comm);
 //   sd.set_producer([]() {
@@ -84,6 +87,9 @@ public:
     }
 
     void stop() {
+        // CONSUMER avisa os PRODUCERs antes de encerrar
+        if (_role == Role::CONSUMER && _running)
+            _send_cancel();
         _running = false;
         _active_period_us = 0;
         if (_listen_thread.joinable())   _listen_thread.join();
@@ -106,7 +112,25 @@ private:
     ResponseMsg _last_response{};
     bool        _has_response{false};
 
+    // ── Rastreamento de consumers (PRODUCER only) ─────────────────────────────
+    // Chave: string MAC ("02:00:00:00:0a:00")
+    struct ConsumerState {
+        uint64_t period_us;
+        std::chrono::steady_clock::time_point last_seen;
+    };
+    std::mutex                          _consumers_mu;
+    std::map<std::string, ConsumerState> _consumers;
+
     int _vm_id() const { return (int)_comm.address().bytes[4]; }
+
+    // ── Helpers de MAC ────────────────────────────────────────────────────────
+    static std::string _mac_key(const Ethernet::Address& addr) {
+        char buf[18];
+        snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 addr.bytes[0], addr.bytes[1], addr.bytes[2],
+                 addr.bytes[3], addr.bytes[4], addr.bytes[5]);
+        return buf;
+    }
 
     // ── Envio de Interest ─────────────────────────────────────────────────────
     void _send_interest() {
@@ -125,6 +149,27 @@ private:
         printf("[SmartData CONSUMER VM%d] Interest type=%s period=%llu us\n",
                _vm_id(), teds_type_name(_type),
                (unsigned long long)_period_us);
+        fflush(stdout);
+    }
+
+    // ── Envio de Cancel ───────────────────────────────────────────────────────
+    // Igual ao Interest mas com period=0 — sinaliza ao PRODUCER para remover
+    // este consumer do mapa e parar de enviar Responses para ele.
+    void _send_cancel() {
+        CancelMsg cm{};
+        cm.type   = static_cast<uint32_t>(_type);
+        cm.period = 0;  // período zero = cancelamento
+
+        Message msg(&cm, sizeof(cm));
+        msg.set_timestamp();
+        Origin self{};
+        memcpy(self.mac, _comm.address().bytes, 6);
+        LocationManager::read(&self.x, &self.y);
+        msg.set_origin(self);
+        _comm.send(&msg);
+
+        printf("[SmartData CONSUMER VM%d] Cancel type=%s enviado\n",
+               _vm_id(), teds_type_name(_type));
         fflush(stdout);
     }
 
@@ -160,14 +205,64 @@ private:
             if (type_raw != static_cast<uint32_t>(_type)) continue; // outro tipo
 
             if (_role == Role::PRODUCER && msg.size() == sizeof(InterestMsg)) {
-                // Recebeu Interest — (re)inicia resposta periódica
                 const InterestMsg* im = static_cast<const InterestMsg*>(msg.data());
                 uint64_t period = im->period;
-                printf("[SmartData PRODUCER VM%d] Interest de VM%d period=%llu us\n",
-                       _vm_id(), (int)src_mac.bytes[4], (unsigned long long)period);
-                fflush(stdout);
+                std::string key = _mac_key(src_mac);
 
-                _active_period_us.store(period);
+                // ── Cancel: period==0 ─────────────────────────────────────────
+                if (period == 0) {
+                    std::lock_guard<std::mutex> lk(_consumers_mu);
+                    if (_consumers.erase(key)) {
+                        printf("[SmartData PRODUCER VM%d] Cancel de VM%d"
+                               " — removido (consumers restantes: %zu)\n",
+                               _vm_id(), (int)src_mac.bytes[4], _consumers.size());
+                        // Recalcula período mínimo; se vazio, para respostas
+                        uint64_t min_p = 0;
+                        for (auto& [k, s] : _consumers)
+                            if (!min_p || s.period_us < min_p) min_p = s.period_us;
+                        _active_period_us.store(min_p); // 0 = para _response_loop
+                    }
+                    fflush(stdout);
+                    continue;
+                }
+
+                // ── Interest normal: period>0 ─────────────────────────────────
+                {
+                    std::lock_guard<std::mutex> lk(_consumers_mu);
+
+                    auto it = _consumers.find(key);
+                    bool is_new = (it == _consumers.end());
+
+                    // Dedup: mesmo consumer, mesmo período, visto recentemente
+                    if (!is_new && it->second.period_us == period) {
+                        it->second.last_seen = std::chrono::steady_clock::now();
+                        printf("[SmartData PRODUCER VM%d] Interest DUPLICADO de VM%d"
+                               " (period=%llu us) — apenas renova TTL\n",
+                               _vm_id(), (int)src_mac.bytes[4],
+                               (unsigned long long)period);
+                        fflush(stdout);
+                        continue;
+                    }
+
+                    _consumers[key] = { period, std::chrono::steady_clock::now() };
+
+                    printf("[SmartData PRODUCER VM%d] Interest %s de VM%d"
+                           " period=%llu us (total consumers: %zu)\n",
+                           _vm_id(),
+                           is_new ? "NOVO" : "ATUALIZADO",
+                           (int)src_mac.bytes[4],
+                           (unsigned long long)period,
+                           _consumers.size());
+                    fflush(stdout);
+
+                    // Recalcula período mínimo entre todos os consumers
+                    uint64_t min_period = period;
+                    for (auto& [k, s] : _consumers)
+                        if (s.period_us < min_period) min_period = s.period_us;
+                    _active_period_us.store(min_period);
+                }
+
+                // Garante que a thread de resposta está rodando (cria apenas uma vez)
                 if (!_response_thread.joinable())
                     _response_thread = std::thread(&SmartData::_response_loop, this);
 
@@ -192,11 +287,39 @@ private:
 
         while (_running && _active_period_us.load() > 0) {
             _send_response();
-            std::this_thread::sleep_for(
-                std::chrono::microseconds(_active_period_us.load()));
+
+            auto period = std::chrono::microseconds(_active_period_us.load());
+            std::this_thread::sleep_for(period);
+
+            // ── Expiração por TTL (fallback para quando Cancel não chega) ────
+            // Remove consumers que não renovaram o Interest em 3 × período.
+            // Isso cobre o caso em que o veículo mudou de quadrante e o NIC
+            // filtrou tanto o Cancel quanto os Interests futuros.
+            {
+                std::lock_guard<std::mutex> lk(_consumers_mu);
+                auto now = std::chrono::steady_clock::now();
+                for (auto it = _consumers.begin(); it != _consumers.end(); ) {
+                    auto ttl = std::chrono::microseconds(it->second.period_us * 3);
+                    if (now - it->second.last_seen > ttl) {
+                        printf("[SmartData PRODUCER VM%d] TTL expirado para consumer"
+                               " %s — removido\n",
+                               _vm_id(), it->first.c_str());
+                        fflush(stdout);
+                        it = _consumers.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                // Recalcula período mínimo após remoções
+                uint64_t min_p = 0;
+                for (auto& [k, s] : _consumers)
+                    if (!min_p || s.period_us < min_p) min_p = s.period_us;
+                _active_period_us.store(min_p); // 0 se mapa vazio → para o loop
+            }
         }
 
-        printf("[SmartData PRODUCER VM%d] respostas encerradas\n", _vm_id());
+        printf("[SmartData PRODUCER VM%d] respostas encerradas"
+               " (sem consumers ativos)\n", _vm_id());
         fflush(stdout);
     }
 };

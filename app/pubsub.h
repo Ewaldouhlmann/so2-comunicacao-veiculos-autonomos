@@ -79,6 +79,21 @@ inline float response_get_velocity(const ResponseMsg& r) {
     float v; memcpy(&v, r.value, 4); return v;
 }
 
+// ── CancelMsg — cancelamento de interesse (broadcast) ────────────────────────
+//
+// Enviada pelo CONSUMER ao encerrar (stop()) para notificar PRODUCERs que
+// podem parar de enviar Responses para ele.
+// O campo period=0 distingue Cancel de Interest normal (period>0).
+// Tamanho idêntico ao InterestMsg (12 bytes) — o PRODUCER diferencia pelo
+// campo period: period==0 → Cancel; period>0 → Interest.
+//
+//   CancelMsg cm{};
+//   cm.type   = static_cast<uint32_t>(TEDSType::POSITION);
+//   cm.period = 0;  // ← período zero sinaliza cancelamento
+//
+// Nota: usa a mesma struct InterestMsg; CancelMsg é apenas um alias semântico.
+using CancelMsg = InterestMsg;  // period==0 indica cancelamento
+
 // ── Nome legível do tipo para logs ────────────────────────────────────────────
 
 inline const char* teds_type_name(TEDSType t) {

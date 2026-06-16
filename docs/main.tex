@@ -710,7 +710,7 @@ próprios \textit{producers}. A chamada a \texttt{subscribe(2\,000\,000)} emite
 um \texttt{InterestMsg} em broadcast com \texttt{period=2\,s}; os veículos no
 mesmo quadrante recebem o Interest e começam a responder a cada 2\,s:
 
-\begin{lstlisting}[caption={RSU como CONSUMER de VELOCITY (\texttt{app/rcu.h}, L99--116).}]
+\begin{lstlisting}[caption={RSU como CONSUMER de VELOCITY (\texttt{app/rcu.h}, L99--120).}]
 // CONSUMER de VELOCITY: pede velocidade dos veiculos do quadrante a cada 2s
 SmartData sd_vel(TEDSType::VELOCITY, SmartData::Role::CONSUMER, comm);
 sd_vel.subscribe(2'000'000);  // dispara InterestMsg broadcast period=2s
@@ -726,7 +726,7 @@ while (running) {
     }
 }
 \end{lstlisting}
-\noindent Implementação: \codelink{app/rcu.h/#L99-L116}{}
+\noindent Implementação: \codelink{app/rcu.h/#L99-L120}{}
 
 
 
@@ -740,7 +740,7 @@ registrado com o mesmo período. Em caso afirmativo, apenas renova o
 registra o consumer ou atualiza o período e recalcula o período mínimo entre
 todos os consumers ativos:
 
-\begin{lstlisting}[caption={Deduplicação de Interest por MAC e renovação de TTL (\texttt{app/smart\_data.h}, L233--262).}]
+\begin{lstlisting}[caption={Deduplicação de Interest por MAC e renovação de TTL (\texttt{app/smart\_data.h}, L277--306).}]
 auto it = _consumers.find(key);
 bool is_new = (it == _consumers.end());
 
@@ -763,7 +763,7 @@ for (auto& [k, s] : _consumers)
     if (s.period_us < min_period) min_period = s.period_us;
 _active_period_us.store(min_period);
 \end{lstlisting}
-\noindent Implementação: \codelink{app/smart_data.h}{L233-L262}
+\noindent Implementação: \codelink{app/smart\_data.h\#L277-L306}{}
 
 \subsection*{5.3 Cancelamento de interesses devido à movimentação dos veículos}
 
@@ -773,7 +773,7 @@ bytes sem alterar o protocolo de rede. O \texttt{CONSUMER} envia
 \texttt{CancelMsg} em \textit{broadcast} no \texttt{stop()}, antes de
 encerrar:
 
-\begin{lstlisting}[caption={CONSUMER envia CancelMsg ao encerrar (\texttt{app/smart\_data.h}, L89--97).}]
+\begin{lstlisting}[caption={CONSUMER envia CancelMsg ao encerrar (\texttt{app/smart\_data.h}, L82--90).}]
 void stop() {
     // CONSUMER avisa os PRODUCERs antes de encerrar
     if (_role == Role::CONSUMER && _running)
@@ -784,14 +784,14 @@ void stop() {
     if (_response_thread.joinable()) _response_thread.join();
 }
 \end{lstlisting}
-\noindent Implementação: \codelink{app/smart_data.h}{L89-L97}
+\noindent Implementação: \codelink{app/smart\_data.h\#L82-L90}{}
 
 Ao receber uma mensagem com \texttt{period==0}, o \texttt{PRODUCER} remove o
 consumer do mapa e recalcula o período mínimo. Se o mapa esvaziar,
 \texttt{\_active\_period\_us} vai a zero e \texttt{\_response\_loop} para
 naturalmente:
 
-\begin{lstlisting}[caption={PRODUCER remove consumer ao receber Cancel (\texttt{app/smart\_data.h}, L213--227).}]
+\begin{lstlisting}[caption={PRODUCER remove consumer ao receber Cancel (\texttt{app/smart\_data.h}, L259--272).}]
 if (period == 0) {
     std::lock_guard<std::mutex> lk(_consumers_mu);
     if (_consumers.erase(key)) {
@@ -808,9 +808,9 @@ if (period == 0) {
 }
 \end{lstlisting}
 
-\noindent Implementação: \codelink{app/smart_data.h}{L213-L227}
+\noindent Implementação: \codelink{app/smart\_data.h\#L259-L272}{}
 
-Além disso, é realizado um TTL passivo (fallback).Para cobrir o caso em que o veículo
+Além disso, é realizado um TTL passivo (fallback). Para cobrir o caso em que o veículo
 muda de quadrante e o \texttt{NIC\_Socket} filtra tanto o \texttt{Cancel}
 quanto os Interests futuros, o \texttt{\_response\_loop} verifica, a cada
 ciclo após o \textit{sleep}, se algum consumer não renovou o
@@ -818,9 +818,9 @@ ciclo após o \textit{sleep}, se algum consumer não renovou o
 removidos do mapa:
 
 \begin{lstlisting}[caption={Expiração por TTL no \texttt{\_response\_loop} (\texttt{app/smart\_data.h}).}]
+{
 // Expiracao por TTL (fallback para quando Cancel nao chega)
 // Remove consumers que nao renovaram Interest em 3x o periodo.
-{
     std::lock_guard<std::mutex> lk(_consumers_mu);
     auto now = std::chrono::steady_clock::now();
     for (auto it = _consumers.begin(); it != _consumers.end(); ) {
@@ -839,7 +839,7 @@ removidos do mapa:
     _active_period_us.store(min_p);
 }
 \end{lstlisting}
-\noindent Implementação: \codelink{app/smart_data.h}{L294-L318}
+\noindent Implementação: \codelink{app/smart\_data.h\#L339-L357}{}
 
 \subsection*{5.4 Validação: testes simples}
 

@@ -49,12 +49,12 @@ KERNEL_KO     := kernel/so2_location.ko
 # Durações por teste (override: make test-T2 T2_DURATION=90)
 T1_VMS      ?= 24
 T1_MSGS     ?= 10
-T1_DURATION ?= 60
+T1_DURATION ?= 90
 T1_MODE     ?= latency
 
 T2_VMS      ?= 6
 T2_MSGS     ?= 200
-T2_DURATION ?= 120
+T2_DURATION ?= 160
 T2_MODE     ?= latency
 
 T3_VMS      ?= 24
@@ -62,13 +62,37 @@ T3_MSGS     ?= 40
 T3_DURATION ?= 60
 T3_MODE     ?= pubsub
 
+# T4 — PubSub Role Validation (8 VMs: 4 RSUs + 4 vehicles, todos quad=11 com VM1)
+# Verifica: veículos produzem VELOCITY + consomem POSITION/QUADRANT;
+#           RSU1 consome VELOCITY; nenhum veículo produz POSITION.
+T4_VMS      ?= 8
+T4_MSGS     ?= 20
+T4_DURATION ?= 30
+T4_MODE     ?= pubsub
+
+# T5 — Interest Deduplication (5 VMs: VM1 RSU quad=11 + VM5 vehicle quad=11)
+# Apenas VM1 e VM5 estão no mesmo quadrante. VM1 re-envia VELOCITY Interest
+# a cada period×3=6s. VM5 deve logar "DUPLICADO" sem criar thread extra.
+T5_VMS      ?= 5
+T5_MSGS     ?= 20
+T5_DURATION ?= 25
+T5_MODE     ?= pubsub
+
+# T6 — Quadrant Filter + PubSub (8 VMs: 4 RSUs em 4 quads + 4 vehicles quad=11)
+# RSU2/3/4 (quad=01/10/00) têm Interests filtrados pela NIC em VM5-8 (quad=11).
+# Critério: "DESCARTADO" aparece, VM1 recebe VELOCITY, VM2 não recebe nada.
+T6_VMS      ?= 8
+T6_MSGS     ?= 20
+T6_DURATION ?= 35
+T6_MODE     ?= pubsub
+
 # Para 'make analyze'
 LOGS ?= logs
 NAME ?= manual
 
 # =============================================================================
 .PHONY: all build build-riscv kernel pack \
-        test-all test-T1 test-T2 test-T3 \
+        test-all test-T1 test-T2 test-T3 test-T4 test-T5 test-T6 \
         analyze kill clean
 
 # =============================================================================
@@ -144,6 +168,8 @@ test-T1: build-riscv kernel
 #
 # Objetivo: validar que a latência se mantém estável sob alta taxa de
 #           mensagens contínuas (200 msgs × 500ms = 100s de transmissão).
+# Duração mínima necessária: boot(~12s) + envio(100s) + espera(15s) = 127s
+#   → T2_DURATION=160 garante margem para stats.print() executar.
 # Critério: latência média < 50ms para cada veículo (VMs 5-6).
 # =============================================================================
 test-T2: build-riscv kernel
@@ -182,7 +208,106 @@ test-T3: build-riscv kernel
 	@bash scripts/analyze_logs.sh "$(LOGS_DIR)/T3" "T3_pubsub_escala"
 
 # =============================================================================
-# test-all — roda T1 + T2 + T3 em sequência
+# T4 — PubSub Role Validation: 8 VMs × 20 msgs (pubsub)
+#
+# Objetivo: verificar que os papéis P5 estão corretos:
+#   Veículos (VM5-8, quad=11): PRODUCER de VELOCITY + CONSUMER de POSITION/QUADRANT
+#   RSUs     (VM1-4)         : CONSUMER de VELOCITY + PRODUCER de POSITION/QUADRANT
+#
+# Critérios:
+#   ≥2/4 veículos produzem VELOCITY (producer ativo)
+#   ≥2/4 veículos recebem POSITION das RSUs (consumer ativo)
+#   RSU1 recebe VELOCITY de pelo menos 1 veículo (fluxo end-to-end)
+#   Nenhum veículo loga "POSITION response" (só RSUs produzem POSITION)
+# =============================================================================
+test-T4: build-riscv kernel
+	@$(MAKE) _pack-T4
+	@echo ""
+	@echo "╔══════════════════════════════════════════════════════════════╗"
+	@echo "║  T4 — PubSub Role Validation                                 ║"
+	@echo "║  $(T4_VMS) VMs × $(T4_MSGS) msgs | mode=$(T4_MODE) | $(T4_DURATION)s               ║"
+	@echo "║  VM1-4(RSU)=CONSUMER(VEL)+PRODUCER(POS/QUAD)                ║"
+	@echo "║  VM5-8(Veíc,quad=11)=PRODUCER(VEL)+CONSUMER(POS/QUAD)       ║"
+	@echo "╚══════════════════════════════════════════════════════════════╝"
+	$(call _launch_vms,$(T4_VMS),T4)
+	@echo "  VMs iniciadas. Aguardando $(T4_DURATION)s..."
+	@sleep $(T4_DURATION)
+	@$(MAKE) kill
+	@sleep 2
+	@bash scripts/analyze_logs.sh "$(LOGS_DIR)/T4" "T4_role_validation"
+
+# =============================================================================
+# T5 — Interest Deduplication: 5 VMs × 20 msgs (pubsub)
+#
+# Objetivo: verificar que Interests repetidos do mesmo consumer não acumulam
+#           threads de resposta no PRODUCER.
+#
+# Cenário: VM1 (RSU quad=11) e VM5 (vehicle quad=11) — únicos no mesmo quad.
+#   t=0s : VM1 envia VELOCITY Interest → VM5 loga "NOVO" + inicia 1 thread
+#   t=6s : VM1 re-envia (period×3=6s)  → VM5 loga "DUPLICADO", sem nova thread
+#   t=12,18,24s: re-envios adicionais  → mais "DUPLICADO", thread única continua
+#
+# Critérios:
+#   "Interest DUPLICADO" em VM5 ≥1 vez (dedup funcionou)
+#   "iniciando respostas periodicas" em VM5 ≤1 vez (sem threads acumuladas)
+# =============================================================================
+test-T5: build-riscv kernel
+	@$(MAKE) _pack-T5
+	@echo ""
+	@echo "╔══════════════════════════════════════════════════════════════╗"
+	@echo "║  T5 — Interest Deduplication                                 ║"
+	@echo "║  $(T5_VMS) VMs × $(T5_MSGS) msgs | mode=$(T5_MODE) | $(T5_DURATION)s               ║"
+	@echo "║  VM1(RSU quad=11) re-envia Interest a VM5 a cada 6s         ║"
+	@echo "║  VM5 deve deduplicar sem criar threads extras                ║"
+	@echo "╚══════════════════════════════════════════════════════════════╝"
+	$(call _launch_vms,$(T5_VMS),T5)
+	@echo "  VMs iniciadas. Aguardando $(T5_DURATION)s..."
+	@sleep $(T5_DURATION)
+	@$(MAKE) kill
+	@sleep 2
+	@bash scripts/analyze_logs.sh "$(LOGS_DIR)/T5" "T5_interest_dedup"
+
+# =============================================================================
+# T6 — Quadrant Filter + PubSub: 8 VMs × 20 msgs (pubsub)
+#
+# Objetivo: verificar que o filtro de quadrante na NIC bloqueia mensagens
+#           de agentes em quadrantes diferentes.
+#
+# Cenário (posições iniciais do kernel module):
+#   VM1: RSU quad=11  |  VM2: RSU quad=01  |  VM3: RSU quad=10  |  VM4: RSU quad=00
+#   VM5-8: Veículos todos em quad=11
+#
+# Esperado:
+#   VM1 (quad=11) recebe VELOCITY de VM5-8 (mesmo quad) ✓
+#   VM2 (quad=01) NÃO recebe VELOCITY — veículos são quad=11, filtrados ✗
+#   "DESCARTADO" nos logs confirma filtro ativo
+#   VM5-8 recebem QUADRANT de VM1 (quad=11), não de VM2/3/4 (outros quads)
+#
+# Critérios:
+#   ≥1 log com "DESCARTADO" (filtro ativo)
+#   VM1 recebe VELOCITY de ≥1 veículo
+#   VM2 NÃO recebe VELOCITY
+#   VM5 recebe QUADRANT
+# =============================================================================
+test-T6: build-riscv kernel
+	@$(MAKE) _pack-T6
+	@echo ""
+	@echo "╔══════════════════════════════════════════════════════════════╗"
+	@echo "║  T6 — Quadrant Filter + PubSub                               ║"
+	@echo "║  $(T6_VMS) VMs × $(T6_MSGS) msgs | mode=$(T6_MODE) | $(T6_DURATION)s               ║"
+	@echo "║  VM5-8 quad=11 → só recebem/enviam para VM1(quad=11)        ║"
+	@echo "║  VM2/3/4 ficam sem veículos → sem VELOCITY recv              ║"
+	@echo "╚══════════════════════════════════════════════════════════════╝"
+	$(call _launch_vms,$(T6_VMS),T6)
+	@echo "  VMs iniciadas. Aguardando $(T6_DURATION)s..."
+	@sleep $(T6_DURATION)
+	@$(MAKE) kill
+	@sleep 2
+	@bash scripts/analyze_logs.sh "$(LOGS_DIR)/T6" "T6_quadrant_filter"
+
+# =============================================================================
+# test-all — roda T1 + T2 + T3 + T4 em sequência
+# (T5 e T6 são focados — executar separadamente com make test-T5 / test-T6)
 # =============================================================================
 test-all: build build-riscv kernel
 	@echo ""
@@ -193,10 +318,12 @@ test-all: build build-riscv kernel
 	@$(MAKE) test-T1
 	@$(MAKE) test-T2
 	@$(MAKE) test-T3
+	@$(MAKE) test-T4
 	@echo ""
 	@echo "================================================================"
 	@echo "  Suite concluída. CSV acumulativo: $(RESULTS_DIR)/summary.csv"
 	@echo "  Relatórios:  $(RESULTS_DIR)/"
+	@echo "  Testes focados: make test-T5 (dedup) / make test-T6 (filtro)"
 	@echo "================================================================"
 
 # =============================================================================

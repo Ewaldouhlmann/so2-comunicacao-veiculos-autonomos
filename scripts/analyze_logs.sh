@@ -14,6 +14,12 @@ SUMMARY="$RESULTS_DIR/summary.csv"
 mkdir -p "$RESULTS_DIR"
 TMPFILE=$(mktemp /tmp/so2_report_XXXXXX.txt)
 
+# Modo da tabela: latency (T1/T2) ou pubsub (T3-T6)
+case "$TEST_NAME" in
+*T1*|*T2*) _is_latency=1 ;;
+*)          _is_latency=0 ;;
+esac
+
 # ── Coleta dados de cada VM ───────────────────────────────────────────────────
 total_vms=0
 vms_with_kernel=0
@@ -27,6 +33,18 @@ lat_count=0
 lat_min=999999999
 lat_max=0
 
+vms_with_producer=0
+vms_with_consumer=0
+vms_vel_consumer=0
+vms_pos_consumer=0
+vms_vel_producer=0
+vms_sent_velocity=0
+vms_recv_position=0
+total_deduplicated=0
+total_cancelled=0
+velocity_fail_list=""
+position_fail_list=""
+
 {
 printf "================================================================\n"
 printf "  SO2 INE5424 — Grupo A6 — Relatório de Teste\n"
@@ -35,9 +53,14 @@ printf "  Teste      : %s\n" "$TEST_NAME"
 printf "  Data/Hora  : %s\n" "$TIMESTAMP"
 printf "  Logs em    : %s\n" "$LOGS_DIR"
 printf "================================================================\n\n"
-printf "%-6s %-10s %-12s %-10s %-12s %-12s\n" \
-    "VM" "KernelMod" "QuadTest" "SyncMsgs" "Lat_med(us)" "PubSub"
-printf "%s\n" "----------------------------------------------------------------------"
+if [ "$_is_latency" -eq 1 ]; then
+    printf "%-6s %-10s %-12s %-10s %-14s\n" \
+        "VM" "KernelMod" "QuadTest" "SyncMsgs" "Lat_med(us)"
+else
+    printf "%-6s %-10s %-12s %-10s %-12s\n" \
+        "VM" "KernelMod" "QuadTest" "SyncMsgs" "PubSub"
+fi
+printf "%s\n" "------------------------------------------------------------"
 } > "$TMPFILE"
 
 for log in $(ls "$LOGS_DIR"/vm*.log 2>/dev/null | sort -V); do
@@ -86,9 +109,39 @@ for log in $(ls "$LOGS_DIR"/vm*.log 2>/dev/null | sort -V); do
         vms_with_pubsub=$((vms_with_pubsub + 1))
     fi
 
-    printf "%-6s %-10s %-12s %-10s %-12s %-12s\n" \
-        "VM$vm_id" "$kernel_ok" "$quad_result" "$sync_count" "$lat_med" "$pubsub_ok" \
-        >> "$TMPFILE"
+    producer_count=$(grep -ac "PRODUCER registered"         "$log" 2>/dev/null || true)
+    consumer_count=$(grep -ac "CONSUMER registered"         "$log" 2>/dev/null || true)
+    vel_prod_count=$(grep -ac "VELOCITY PRODUCER registered" "$log" 2>/dev/null || true)
+    vel_cons_count=$(grep -ac "VELOCITY CONSUMER registered" "$log" 2>/dev/null || true)
+    pos_cons_count=$(grep -ac "POSITION CONSUMER registered" "$log" 2>/dev/null || true)
+    velocity_sent=$(grep -ac  "VELOCITY response sent"       "$log" 2>/dev/null || true)
+    position_recv=$(grep -ac  "POSITION received"            "$log" 2>/dev/null || true)
+    dedup_count=$(grep -ac    "Interest deduplicated"        "$log" 2>/dev/null || true)
+    cancel_count=$(grep -ac   "Interest cancelled"           "$log" 2>/dev/null || true)
+
+    [ "$producer_count" -gt 0 ] && vms_with_producer=$((vms_with_producer + 1))
+    [ "$consumer_count" -gt 0 ] && vms_with_consumer=$((vms_with_consumer + 1))
+    [ "$vel_cons_count" -gt 0 ] && vms_vel_consumer=$((vms_vel_consumer + 1))
+    [ "$pos_cons_count" -gt 0 ] && vms_pos_consumer=$((vms_pos_consumer + 1))
+    [ "$vel_prod_count" -gt 0 ] && vms_vel_producer=$((vms_vel_producer + 1))
+    [ "$velocity_sent"  -gt 0 ] && vms_sent_velocity=$((vms_sent_velocity + 1))
+    [ "$position_recv"  -gt 0 ] && vms_recv_position=$((vms_recv_position + 1))
+    total_deduplicated=$((total_deduplicated + dedup_count))
+    total_cancelled=$((total_cancelled + cancel_count))
+    [ "$vel_prod_count" -gt 0 ] && [ "$velocity_sent" -eq 0 ] && \
+        velocity_fail_list="$velocity_fail_list VM$vm_id"
+    [ "$pos_cons_count" -gt 0 ] && [ "$position_recv" -eq 0 ] && \
+        position_fail_list="$position_fail_list VM$vm_id"
+
+    if [ "$_is_latency" -eq 1 ]; then
+        printf "%-6s %-10s %-12s %-10s %-14s\n" \
+            "VM$vm_id" "$kernel_ok" "$quad_result" "$sync_count" "$lat_med" \
+            >> "$TMPFILE"
+    else
+        printf "%-6s %-10s %-12s %-10s %-12s\n" \
+            "VM$vm_id" "$kernel_ok" "$quad_result" "$sync_count" "$pubsub_ok" \
+            >> "$TMPFILE"
+    fi
 done
 
 # ── Sumário ───────────────────────────────────────────────────────────────────
@@ -100,12 +153,17 @@ printf "  VMs executadas    : %d\n"    "$total_vms"
 printf "  Módulo kernel OK  : %d/%d\n" "$vms_with_kernel"  "$total_vms"
 printf "  QuadrantTest 4/4  : %d/%d\n" "$vms_quadrant_ok"  "$total_vms"
 printf "  VMs com sync      : %d/%d\n" "$vms_with_sync"    "$total_vms"
-printf "  VMs com pubsub    : %d/%d\n" "$vms_with_pubsub"  "$total_vms"
-printf "  Total msgs LOC    : %d\n"    "$total_msgs_sent"
-printf "  Total RSP/POSITION: %d\n"    "$total_rsp_recv"
-if [ "$lat_count" -gt 0 ]; then
-    printf "  Latência média    : %d us\n"       $((lat_sum / lat_count))
-    printf "  Latência min/max  : %d/%d us\n"    "$lat_min" "$lat_max"
+if [ "$_is_latency" -eq 1 ]; then
+    printf "  Total msgs LOC    : %d\n"  "$total_msgs_sent"
+    printf "  Total RSP recv    : %d\n"  "$total_rsp_recv"
+    if [ "$lat_count" -gt 0 ]; then
+        printf "  Latência média    : %d us\n"    $((lat_sum / lat_count))
+        printf "  Latência min/max  : %d/%d us\n" "$lat_min" "$lat_max"
+    fi
+else
+    printf "  VMs com pubsub    : %d/%d\n" "$vms_with_pubsub" "$total_vms"
+    printf "  Total Interests   : %d\n"    "$total_msgs_sent"
+    printf "  Total Responses   : %d\n"    "$total_rsp_recv"
 fi
 printf "\n  VEREDICTO:\n"
 errors=0
@@ -123,6 +181,67 @@ errors=0
 printf "\n  Relatório salvo em: %s\n" "$REPORT"
 printf "================================================================\n"
 } >> "$TMPFILE"
+
+# ── P5 PubSub Summary (apenas testes pubsub: T3-T6) ─────────────────────────
+case "$TEST_NAME" in
+*T1*|*T2*) : ;;  # modo latency — P5 não se aplica; coberto por T3-T6
+*)
+n_rsus=$vms_vel_consumer      # VMs that subscribe to VELOCITY = RSU nodes
+n_vehicles=$vms_pos_consumer  # VMs that subscribe to POSITION = vehicle nodes
+{
+printf "\n================================================================\n"
+printf "  P5 PubSub Summary — %s\n" "$TEST_NAME"
+printf "================================================================\n"
+printf "  VMs with active PRODUCER:   %d/%d\n" "$vms_with_producer" "$total_vms"
+printf "  VMs with active CONSUMER:   %d/%d\n" "$vms_with_consumer" "$total_vms"
+printf "  VMs that sent VELOCITY:     %d/%d\n" "$vms_sent_velocity"  "$total_vms"
+printf "  VMs that received POSITION: %d/%d\n" "$vms_recv_position"  "$total_vms"
+printf "  Interest deduplication:     %d events\n" "$total_deduplicated"
+printf "  Interest cancellation:      %d events\n"  "$total_cancelled"
+case "$TEST_NAME" in
+*T4*|*T6*)
+    printf "\n  T4 Pass Criteria:\n"
+    t4_errors=0
+    if [ "$n_rsus" -eq 0 ]; then
+        printf "  [WARN] No RSU VMs detected (no PRODUCER registered)\n"
+        t4_errors=$((t4_errors + 1))
+    elif [ "$vms_sent_velocity" -ge "$n_rsus" ]; then
+        printf "  [PASS] VMs that sent VELOCITY: %d/%d\n" "$vms_sent_velocity" "$n_rsus"
+    else
+        printf "  [FAIL] VMs that sent VELOCITY: %d/%d" "$vms_sent_velocity" "$n_rsus"
+        [ -n "$velocity_fail_list" ] && printf " (missing:%s)" "$velocity_fail_list"
+        printf "\n"
+        t4_errors=$((t4_errors + 1))
+    fi
+    if [ "$n_vehicles" -eq 0 ]; then
+        printf "  [WARN] No vehicle VMs detected (no CONSUMER registered)\n"
+        t4_errors=$((t4_errors + 1))
+    elif [ "$vms_recv_position" -ge "$n_vehicles" ]; then
+        printf "  [PASS] VMs that received POSITION: %d/%d\n" "$vms_recv_position" "$n_vehicles"
+    else
+        printf "  [FAIL] VMs that received POSITION: %d/%d" "$vms_recv_position" "$n_vehicles"
+        [ -n "$position_fail_list" ] && printf " (missing:%s)" "$position_fail_list"
+        printf "\n"
+        t4_errors=$((t4_errors + 1))
+    fi
+    [ "$t4_errors" -eq 0 ] && printf "  [PASS] T4 all criteria met\n"
+    ;;
+*T5*)
+    printf "\n  T5 Deduplication Criteria:\n"
+    [ "$total_deduplicated" -ge 1 ] \
+        && printf "  [PASS] Interest deduplication: %d events\n" "$total_deduplicated" \
+        || printf "  [FAIL] Interest deduplication: 0 events (re-send mechanism not triggered)\n"
+    [ "$vms_sent_velocity" -ge 1 ] \
+        && printf "  [PASS] At least 1 VM sent VELOCITY\n" \
+        || printf "  [FAIL] No VM sent VELOCITY\n"
+    [ "$vms_recv_position" -ge 1 ] \
+        && printf "  [PASS] At least 1 VM received POSITION\n" \
+        || printf "  [FAIL] No VM received POSITION\n"
+    ;;
+esac
+printf "================================================================\n"
+} >> "$TMPFILE"
+esac
 
 # Exibe e salva
 cat "$TMPFILE" | tee "$REPORT"

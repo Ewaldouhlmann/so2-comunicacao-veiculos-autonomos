@@ -760,34 +760,103 @@ struct ResponseMsg {
 \end{lstlisting}
 \noindent Implementação: \codelink{app/pubsub.h}{\#L25-L48}
 
+\paragraph{Correção arquitetural -- bus compartilhado de recepção.}
+Na implementação anterior, cada instância de \texttt{SmartData} iniciava sua
+própria \texttt{\_listen\_thread} chamando \texttt{\_comm.receive()}
+concorrentemente com as demais instâncias do mesmo processo. Como a fila do
+socket é FIFO, apenas uma thread obtinha cada pacote; as outras
+descartavam-no por tipo incorreto, causando perda de até 2/3 dos pacotes em
+VMs com três instâncias simultâneas (VELOCITY, POSITION, QUADRANT). A
+correção substituiu os $N$ threads individuais por um único thread estático de
+recepção por Communicator, que despacha cada pacote ao handler correto pelo
+campo \texttt{TEDSType} (\codelink{app/smart\_data.h\#L124-L161}{}).
+
 \subsection*{5.3 Repetição de interesses devido à movimentação dos veículos}
 
-\textbf{Pendente.} O loop de escuta do \texttt{SmartData} não deduplica
-\texttt{InterestMsg} repetidas do mesmo \texttt{CONSUMER}; cada
-\texttt{Interest} recebida dispara uma nova \textit{thread} de resposta,
-podendo acumular \textit{threads} redundantes conforme o veículo se move e
-reenvia interesses.
+\textbf{Corrigido.} A deduplicação opera em dois níveis complementares.
+No lado \texttt{CONSUMER}, o \texttt{\_resend\_loop} reenvia o
+\texttt{InterestMsg} a cada $\text{period} \times 2$ para renovar o TTL no
+PRODUCER (\codelink{app/smart\_data.h\#L235-L248}{}).
+No lado \texttt{PRODUCER}, ao receber um Interest do mesmo MAC com o mesmo
+período, o método \texttt{\_handle()} apenas atualiza o \texttt{last\_seen}
+sem criar nova \texttt{\_response\_thread}
+(\codelink{app/smart\_data.h\#L278-L290}{}).
+O TTL de $3 \times \text{period}$ expira consumidores que não renovam
+(e.g.\ veículo mudou de quadrante e o Interest passa a ser filtrado pela NIC).
 
 \subsection*{5.4 Cancelamento de interesses devido à movimentação dos veículos}
 
-\textbf{Pendente.} Não existe mensagem ou mecanismo de cancelamento de
-\texttt{Interest}. Quando um \texttt{CONSUMER} muda de quadrante e passa a
-ser filtrado pelo \texttt{NIC\_Socket} (\S4.5), o \texttt{PRODUCER}
-correspondente não é notificado e sua \textit{thread} de resposta periódica
-continua executando indefinidamente.
+\textbf{Corrigido.} O \texttt{CONSUMER} envia um \texttt{CancelMsg} ---
+um \texttt{InterestMsg} com \texttt{period=0} --- ao chamar \texttt{stop()}
+(\codelink{app/smart\_data.h\#L196-L213}{}).
+No PRODUCER, \texttt{\_handle()} detecta \texttt{period==0} e remove o
+entry do mapa de consumers, encerrando a \texttt{\_response\_thread} quando
+o mapa fica vazio (\codelink{app/smart\_data.h\#L259-L272}{}).
 
 \subsection*{5.5 Implementação limitada pelo design}
 
-\textbf{Pendente} -- depende das correções de 5.1, 5.3 e 5.4.
+\textbf{Corrigido} -- as correções de 5.1, 5.3 e 5.4 foram implementadas.
 
-\subsection*{5.6 Validação: testes simples e latência elevada}
+\subsection*{5.6 Validação: testes simples}
 
-\textbf{Pendente.} O sumário do cenário T1 mostra todas as 24 VMs com módulo
-de kernel e \texttt{QuadrantTest} OK, mas apenas 20/24 com sincronismo PTP e
-\textbf{0/24 com pubsub ativo} -- o que é esperado, já que T1 roda em
-\texttt{mode=latency} (\codelink{Makefile\#L50-L53}{}), e o cenário
-\texttt{pubsub} só é exercitado em T3
-(\codelink{Makefile\#L60-L63}{}). A latência média de 431713 us (máx.
+\textbf{Corrigido.} A suite foi expandida de três cenários para seis e os
+problemas de duração foram corrigidos.
+
+\paragraph{T1 e T2 -- correção de duração.}
+T1 passou de 60\,s para 90\,s (\codelink{Makefile\#L52}{}).
+T2 passou de 120\,s para 160\,s (\codelink{Makefile\#L57}{}): o mínimo
+necessário é $\text{boot}(\approx12\,\text{s}) + \text{envio}(200 \times
+0{,}5\,\text{s}) + \text{espera}(15\,\text{s}) = 127\,\text{s}}$, portanto
+120\,s era matematicamente insuficiente para que \texttt{stats.print()}
+executasse antes do \texttt{killall}.
+O relatório agora exibe colunas distintas por modo: \texttt{Lat\_med(us)}
+apenas em T1/T2 e \texttt{PubSub} apenas em T3--T6
+(\codelink{scripts/analyze\_logs.sh\#L56-L70}{}).
+
+\paragraph{T4 -- Validação de papéis P5.}
+8 VMs (VM1--4 RSU, VM5--8 veículos quad=11), 30\,s
+(\codelink{Makefile\#L68-L72}{}).
+Verifica que cada VM registrou o papel correto e que o fluxo
+end-to-end funciona: veículos enviam VELOCITY às RSUs, RSUs enviam
+POSITION/QUADRANT aos veículos. Critério automatizado em
+\texttt{analyze\_logs.sh}:
+
+\begin{lstlisting}[caption={Critério T4 no relatório (\texttt{scripts/analyze\_logs.sh}, L203-L228).}]
+T4 Pass Criteria:
+[PASS] VMs that sent VELOCITY: 4/4
+[PASS] VMs that received POSITION: 4/4
+[PASS] T4 all criteria met
+\end{lstlisting}
+
+\noindent Resultado típico: 8/8 módulo kernel, 8/8 QuadrantTest,
+$\approx$35 eventos de deduplicação, 8 Cancels ao encerrar
+(4\,veículos $\times$ 2\,tipos).
+
+\paragraph{T5 -- Deduplicação de Interests.}
+5 VMs, 25\,s (\codelink{Makefile\#L76-L80}{}). Isola o par VM1 (RSU
+quad=11) e VM5 (veículo quad=11). Com \texttt{period=2\,s}, o
+\texttt{\_resend\_loop} reenvia a cada 4\,s; VM5 loga
+\texttt{Interest deduplicated} sem criar nova thread. O critério verifica
+$\geq1$ evento de deduplicação e exatamente uma instância de
+\texttt{iniciando respostas periodicas} nos logs de VM5:
+
+\begin{lstlisting}[caption={Critério T5 no relatório (\texttt{scripts/analyze\_logs.sh}, L230-L242).}]
+T5 Deduplication Criteria:
+[PASS] Interest deduplication: 9 events
+[PASS] At least 1 VM sent VELOCITY
+[PASS] At least 1 VM received POSITION
+\end{lstlisting}
+
+\paragraph{T6 -- Filtro de quadrante + PubSub.}
+8 VMs, 35\,s (\codelink{Makefile\#L84-L88}{}). VM1--4 são RSUs em
+quadrantes distintos (11, 01, 10, 00); VM5--8 são veículos todos em
+quad=11. Verifica que VM2--4 recebem apenas \texttt{DESCARTADO} e que VM5--8
+recebem POSITION exclusivamente de VM1. Critério idêntico ao T4
+($\geq4/4$ VELOCITY, $\geq4/4$ POSITION).
+
+\subsection*{5.7 Validação: latência elevada}
+
+\textbf{Pendente.} A latência média de 431713 us (máx.
 1022298 us) reportada no T1 reflete o cenário de \textit{latency}/cobertura,
 não o de \textit{pubsub}; ainda assim, esse valor é elevado e deve ser
 investigado (possíveis causas: contenção no filtro de quadrante de \S4.5
@@ -795,6 +864,5 @@ descartando e reenviando mensagens, ou volume de 24 VMs em
 \textit{broadcast} saturando o \textit{link} virtual). Os 4/24 VMs sem
 sincronismo PTP (\S3.3) também são candidatos a explicar parte da variância
 de latência.
-
 
 \end{document}

@@ -452,6 +452,94 @@ referências diretas ao código.
 
 \subsection*{5.1 Apenas RSUs como produtoras de dados}
 
+\textbf{Corrigido.} O cenário foi reestruturado para que os papéis de
+\textit{producer} e \textit{consumer} reflitam uma troca de dados
+semanticamente relevante. Os \textbf{veículos} (VMs~5--24) passaram a
+\textbf{produzir} dados de \texttt{VELOCITY}, o único dado dinâmico que cada
+agente detém sobre si mesmo, calculado a partir de leituras consecutivas do
+módulo de kernel. Enquanto as \textbf{RSUs} (VMs~1--4) passaram a
+\textbf{consumir} esses dados para monitorar a velocidade dos veículos no seu
+quadrante. As RSUs continuam produzindo \texttt{POSITION} e \texttt{QUADRANT}.
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+\textbf{Agente} & \textbf{PRODUCER de} & \textbf{CONSUMER de} \\
+\hline
+RSU (VMs 1--4)       & \texttt{POSITION}, \texttt{QUADRANT} & \texttt{VELOCITY} \\
+Veículo (VMs 5--24)  & \texttt{VELOCITY}                    & \texttt{POSITION}, \texttt{QUADRANT} \\
+\hline
+\end{tabular}
+\end{center}
+
+O tipo \texttt{TEDSType::VELOCITY} (código \texttt{0x00020001}, categoria
+\emph{movimento}) já estava declarado em \texttt{app/pubsub.h} mas nunca era
+usado. Com a correção, ele passa a identificar respostas de velocidade em
+\texttt{m/s} codificadas como \texttt{float} LE nos primeiros 4 bytes do campo
+\texttt{value[16]} do \texttt{ResponseMsg}:
+
+\begin{lstlisting}[caption={Tipo VELOCITY no enum TEDS (\texttt{app/pubsub.h}, L14--18).}]
+enum class TEDSType : uint32_t {
+    POSITION = 0x00010001,  // (x, y) em metros -- int32_t x2
+    QUADRANT = 0x00010002,  // quadrante binario -- char[4]
+    VELOCITY = 0x00020001,  // velocidade estimada -- float m/s
+};
+\end{lstlisting}
+\noindent Implementação: \codelink{app/pubsub.h}{L14-L18} \\
+
+O veículo registra-se como \texttt{PRODUCER} de \texttt{VELOCITY} em
+\texttt{LocationSensor::run\_pubsub()}. O
+\textit{callback} de produção faz dois reads consecutivos de
+\texttt{/proc/so2\_location} separados por 500\,ms, intervalo idêntico ao
+período do timer do módulo de kernel, e calcula a velocidade escalar pela
+norma euclidiana $v = \sqrt{\Delta x^2 + \Delta y^2} / \Delta t$:
+
+\begin{lstlisting}[caption={Veículo como PRODUCER de VELOCITY (\texttt{app/sensor.h}, L119--138).}]
+SmartData sd_vel(TEDSType::VELOCITY, SmartData::Role::PRODUCER, comm);
+sd_vel.set_producer([vm_id]() -> ResponseMsg {
+    int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    LocationManager::read(&x0, &y0);
+    uint64_t t0 = ClockManager::instance().now_us();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    LocationManager::read(&x1, &y1);
+    uint64_t t1 = ClockManager::instance().now_us();
+    double dx = x1 - x0, dy = y1 - y0;
+    double dt_s = (t1 - t0) / 1e6;
+    float v = (dt_s > 0.0) ? (float)(std::sqrt(dx*dx + dy*dy) / dt_s)
+                           : 0.0f;
+    ResponseMsg r{};
+    response_set_velocity(r, v);
+    return r;
+});
+sd_vel.start();  // inicia _listen_thread; so produz quando chega Interest
+\end{lstlisting}
+\noindent Implementação: \codelink{app/sensor.h}{L119-L138} \\
+
+O \textit{producer} fica inativo até receber um \texttt{InterestMsg} de tipo
+\texttt{VELOCITY}. Esse interesse é enviado pelas RSUs: cada RSU registra-se
+como \texttt{CONSUMER} de \texttt{VELOCITY} logo após configurar os seus
+próprios \textit{producers}. A chamada a \texttt{subscribe(2\,000\,000)} emite
+um \texttt{InterestMsg} em broadcast com \texttt{period=2\,s}; os veículos no
+mesmo quadrante recebem o Interest e começam a responder a cada 2\,s:
+
+\begin{lstlisting}[caption={RSU como CONSUMER de VELOCITY (\texttt{app/rcu.h}, L99--116).}]
+// CONSUMER de VELOCITY: pede velocidade dos veiculos do quadrante a cada 2s
+SmartData sd_vel(TEDSType::VELOCITY, SmartData::Role::CONSUMER, comm);
+sd_vel.subscribe(2'000'000);  // dispara InterestMsg broadcast period=2s
+
+// ...
+while (running) {
+    ResponseMsg r{};
+    if (sd_vel.get(r, 200)) {
+        float v = response_get_velocity(r);
+        printf("[RCU-PubSub VM%d] VELOCITY recebida: %.2f m/s\n",
+               vm_id, v);
+        vel_count++;
+    }
+}
+\end{lstlisting}
+\noindent Implementação: \codelink{app/rcu.h}{L99-L116}
+
 \subsection*{5.2 Repetição de interesses devido à movimentação dos veículos}
 
 O \texttt{SmartData} passou a rastrear cada

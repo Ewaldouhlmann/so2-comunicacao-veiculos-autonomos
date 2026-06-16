@@ -1,0 +1,577 @@
+\documentclass[a4paper,11pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazilian]{babel}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    urlcolor=blue,
+    citecolor=blue
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{Reavaliação -- Grupo A6}
+\fancyhead[R]{INE5424 -- 2026/1}
+\fancyfoot[C]{\thepage}
+
+\newcommand{\repo}{https://github.com/gustavo-c-cunha/so2}
+\newcommand{\branch}{master}
+
+% Caixa de feedback original do professor
+\newtcolorbox{feedback}{
+    breakable, colback=red!5!white, colframe=red!60!black,
+    boxrule=0.5pt, arc=2pt, left=6pt, right=6pt, top=4pt, bottom=4pt,
+    fonttitle=\bfseries, title={Feedback recebido}
+}
+
+% Link de linha para o repositório
+\newcommand{\codelink}[2]{\href{\repo/blob/\branch/#1}{\nolinkurl{#1\##2}}}
+
+% Estilo dos blocos de código
+\definecolor{codebg}{HTML}{1e1e1e}
+\definecolor{codefg}{HTML}{d4d4d4}
+\definecolor{codecomment}{HTML}{6a9955}
+\definecolor{codekeyword}{HTML}{569cd6}
+\definecolor{codestring}{HTML}{ce9178}
+
+\lstdefinestyle{so2code}{
+    backgroundcolor=\color{codebg},
+    basicstyle=\ttfamily\footnotesize\color{codefg},
+    keywordstyle=\color{codekeyword},
+    commentstyle=\color{codecomment}\itshape,
+    stringstyle=\color{codestring},
+    numberstyle=\tiny\color{gray},
+    numbers=left,
+    numbersep=6pt,
+    breaklines=true,
+    showstringspaces=false,
+    frame=single,
+    framerule=0pt,
+    rulecolor=\color{codebg},
+    xleftmargin=1.5em,
+    framexleftmargin=1.5em,
+    captionpos=b,
+    tabsize=4,
+}
+\lstset{style=so2code, language=C++}
+
+\title{Reavaliação do Projeto de Comunicação\\ em Sistemas Autônomos Críticos\\
+\large Resposta item a item aos feedbacks de P1--P5}
+\author{Grupo A6 \\ Ewaldo Uhlmann Junior (22200358) \\ Gustavo Correa da Cunha (19203743) \\ Santiago Maszong (946630)}
+\date{Florianópolis, 15 de junho de 2026}
+
+\begin{document}
+
+\maketitle
+
+\noindent
+\textbf{Repositório:} \url{\repo} (branch \texttt{\branch})
+
+\section*{Como ler este documento}
+
+Para cada etapa (P1 a P5), reproduzimos o feedback recebido do professor e, na
+sequência, comentamos cada ponto individualmente. Quando o ponto já foi
+corrigido, indicamos o arquivo e as linhas exatas da correção no repositório,
+com um trecho do código correspondente. Quando o ponto ainda está pendente,
+isso é indicado explicitamente, sem referência de código.
+
+\section{P1 -- Preparação do Cenário de Comunicação entre Sistemas Autônomos}
+
+\begin{feedback}
+Design: Diagramas não modelam o kernel. Usaram uma thread de recepção que
+precisa ser removida para o P2. Modelaram o endereçamento lógico, mas não
+souberam explicá-lo. Implementation: Requisitos mal modelados: Linux
+(\texttt{AF\_PACKET} exclusivo do kernel Linux); \texttt{g++} com C++20;
+\texttt{sudo} para abrir raw sockets; \texttt{tmux} (opcional) para
+\texttt{make run-5vms} com múltiplos terminais. Make clean deixa sujeira.
+Compila, mas não gera um teste executável. Tests / Validation: Não rodaram
+testes da biblioteca com o QEMU. Make run não roda testes. Testes não rodam
+(erro de tty). Presentation: Slides com figuras com fontes muito pequenas,
+impossíveis de ler.
+\end{feedback}
+
+\subsection*{1.1 Diagramas não modelam o kernel}
+
+\textbf{Corrigido.} Os diagramas de sequência passaram a incluir
+explicitamente a camada de kernel (Linux Kernel $\rightarrow$ socket
+\texttt{AF\_PACKET} $\rightarrow$ \texttt{NIC\_Socket} $\rightarrow$
+\texttt{Protocol}), apresentados a partir da entrega 2. A interação real com
+o kernel está implementada na abertura do socket:
+
+\begin{lstlisting}[caption={Abertura socket \texttt{do AF\_PACKET} junto ao kernel Linux (\texttt{src/engine\_socket.cpp}, L29-31).}]
+void Engine_Socket::_open(const std::string & iface) {
+    _fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (_fd < 0) { perror("socket(AF_PACKET)"); return; }
+\end{lstlisting}
+\noindent Implementação: \codelink{src/engine_socket.cpp}{L29-L31}
+
+\subsection*{1.2 Thread de recepção precisa ser removida}
+
+\textbf{Corrigido.} A thread de recepção por polling foi substituída por uma
+\textit{thread} que dorme em \texttt{sem\_wait} e só é acordada por um
+\textit{handler} de \texttt{SIGIO} (signal-safe, apenas \texttt{sem\_post}),
+drenando todos os frames disponíveis em cada acordada:
+
+\begin{lstlisting}[caption={Socket assíncrono e thread de recepção orientada a sinal (\texttt{lib/network/nic\_socket.h}, L25-53).}]
+sem_init(&_rx_sem, 0, 0);
+
+int fd = EngineT::fd();
+if (fd >= 0) {
+    fcntl(fd, F_SETOWN, getpid());
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_ASYNC | O_NONBLOCK);
+
+    struct sigaction sa{};
+    sa.sa_handler = &_interrupt_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGIO, &sa, nullptr);
+}
+
+_rx_thread = std::thread([this]() {
+    while (_running) {
+        if (sem_wait(&_rx_sem) == 0) {
+            if (!_running) break;
+            this->_handle_rx();
+        }
+    }
+});
+\end{lstlisting}
+\noindent Implementação: \codelink{lib/network/nic_socket.h}{L25-L53}
+
+\subsection*{1.3 Endereçamento lógico mal explicado}
+
+\textbf{Corrigido.} O endereçamento lógico foi formalizado no cabeçalho do
+Protocolo: \texttt{src\_port}/\texttt{dst\_port} identificam o componente
+lógico dentro de cada VM, enquanto o endereço físico (MAC) e a posição atual
+ficam em \texttt{Origin}:
+
+\begin{lstlisting}[caption={Cabeçalho do Protocolo: porta lógica + origem física (\texttt{lib/protocol/protocol.h}, L16-22).}]
+struct ProtocolHeader {
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint64_t timestamp_us;
+    Origin origin;
+} __attribute__((packed)); // 2 + 2 + 8 + 14 = 26
+\end{lstlisting}
+\noindent Implementação: \codelink{lib/protocol/protocol.h}{L16-L22}
+
+\subsection*{1.4 Requisitos mal modelados}
+
+\textbf{Corrigido (Linux/\texttt{AF\_PACKET}).} Ver \S1.1.
+
+\textbf{Atenção (\texttt{g++} com C++20).} O \texttt{Makefile} atual compila com C++17:
+
+\begin{lstlisting}[caption={Padrão de linguagem no Makefile (\texttt{Makefile}, L21-23).}]
+CXXFLAGS  := -std=c++17 -Wall -Wextra -w -pthread \
+             -Ilib/core -Ilib/network -Ilib/protocol -Ilib/time -Iapp
+CXXFLAGS_RISCV := -std=c++17 -static -w -pthread \
+\end{lstlisting}
+\noindent Implementação: \codelink{Makefile}{L21-L23}
+
+\textbf{Corrigido (\texttt{sudo}).} Binário roda dentro da VM QEMU com privilégios de \textit{root} no \textit{guest}.
+
+\textbf{Corrigido (\texttt{tmux}).} Lançamento de VMs agora via macro \texttt{\_launch\_vms} do \texttt{Makefile}.
+
+\subsection*{1.5 \texttt{make clean} deixa sujeira}
+
+\textbf{Corrigido.}
+
+\begin{lstlisting}[caption={Alvo \texttt{clean} revisado (\texttt{Makefile}, L216-223).}]
+clean:
+	rm -f $(APP) $(APP_RISCV)
+	rm -f $(INITRAMFS_OUT)
+	rm -f kernel/so2_location.ko kernel/*.o kernel/*.mod kernel/*.mod.c
+	rm -f kernel/modules.order kernel/Module.symvers
+	rm -rf arquivos-qemu/tmp
+	rm -rf $(LOGS_DIR) $(RESULTS_DIR)
+	rm -f /tmp/initramfs_so2.cpio /tmp/initramfs_output_*.cpio
+\end{lstlisting}
+\noindent Implementação: \codelink{Makefile}{L216-L223}
+
+\subsection*{1.6 Compila mas não gera teste executável}
+
+\textbf{Corrigido.}
+
+\begin{lstlisting}[caption={Binários gerados e alvo principal (\texttt{Makefile}, L37-38, L77).}]
+APP       := app_bin
+APP_RISCV := app_riscv
+...
+all: build build-riscv kernel test-all
+\end{lstlisting}
+\noindent Implementação: \codelink{Makefile}{L37-L38} e \codelink{Makefile}{L77}
+
+\subsection*{1.7 Slides com fontes muito pequenas}
+
+\textbf{Corrigido.}
+
+\section{P2 -- Comunicação entre Componentes de um mesmo Sistema Autônomo}
+
+\begin{feedback}
+Design: Propagação de interrupções de rede com sinais, mas handler apenas
+seta um flag, sendo signal-safe e com um laço de recepção a cada sinal, mas
+sem propagação imediata. Memória compartilhada inicializada corretamente e
+operações sincronizadas com pthreads, mas dentro da memória compartilhada.
+Não bloqueiam quando os buffers são exauridos. Replicam MAC address na
+mensagem. Implementação: Limitado pelo design. Validação: Make não compila e
+exige estatísticas. Testes relativamente simples, sem fuzzing. Apresentação: OK.
+\end{feedback}
+
+\subsection*{2.1 Sinais sem propagação imediata}
+
+\textbf{Corrigido.} O \textit{handler} de \texttt{SIGIO} faz apenas
+\texttt{sem\_post()} (signal-safe). A \textit{thread} acorda e drena
+\textbf{todos} os frames disponíveis até \texttt{EAGAIN}:
+
+\begin{lstlisting}[caption={Drenagem completa por acordada (\texttt{lib/network/nic\_socket.h}, L116-135).}]
+static void _interrupt_handler(int) {
+    sem_post(&_rx_sem);
+}
+
+void _handle_rx() {
+    Buffer_t * buf = nullptr;
+    int n = 0;
+
+    while (true) {
+        buf = get_free_buffer();
+        if (!buf) break;
+        n = EngineT::receive(buf->data());
+        if (n <= 0) {
+            EngineT::release_buffer(buf);
+            break;
+        }
+\end{lstlisting}
+\noindent Implementação: \codelink{lib/network/nic_socket.h}{L116-L135}
+
+\subsection*{2.2 Sincronização de memória compartilhada}
+
+\textbf{Parcialmente corrigido.} Sincronização via \texttt{pthread\_mutex}/\texttt{pthread\_cond}
+com \texttt{PTHREAD\_PROCESS\_SHARED} dentro do segmento \texttt{ShmLayout}:
+
+\begin{lstlisting}[caption={Mutex/cond PROCESS\_SHARED na SHM (\texttt{src/engine\_shm.cpp}, L28-38).}]
+pthread_mutexattr_t mattr;
+pthread_mutexattr_init(&mattr);
+pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED);
+pthread_mutex_init(&_layout->mutex, &mattr);
+pthread_mutexattr_destroy(&mattr);
+\end{lstlisting}
+\noindent Implementação: \codelink{src/engine_shm.cpp}{L28-L38}
+
+\subsection*{2.3 Buffers não bloqueiam quando exauridos}
+
+\textbf{Corrigido.} Pool de buffers com semáforo de \textit{backpressure}:
+
+\begin{lstlisting}[caption={Backpressure no pool de buffers (\texttt{lib/network/engine\_socket.h}, L20-37).}]
+Buffer<Ethernet::Frame> * get_free_buffer() {
+    sem_wait(&_free_sem);
+    for (unsigned int i = 0; i < POOL_SIZE; i++) {
+        if (_buffer[i].empty()) return &_buffer[i];
+    }
+    sem_post(&_free_sem);
+    return nullptr;
+}
+void release_buffer(Buffer<Ethernet::Frame> * buf) {
+    if (buf) { buf->clear(); sem_post(&_free_sem); }
+}
+\end{lstlisting}
+\noindent Implementação: \codelink{lib/network/engine_socket.h}{L20-L37}
+
+\subsection*{2.4 Replicação de MAC address}
+
+\textbf{Parcialmente corrigido.} \texttt{Origin} (MAC + posição $x,y$) continua
+replicado no \texttt{ProtocolHeader} pois o MAC do frame Ethernet por si só não
+carrega a posição necessária ao filtro de quadrante.
+Implementação: \codelink{lib/network/nic_socket.h}{L98-L108}
+
+\subsection*{2.5--2.6 Implementação / Make / Estatísticas}
+
+\textbf{Corrigido.} Ver \S1.6. Estatísticas de tráfego em
+\codelink{lib/network/nic_socket.h}{L152-L153}.
+
+\subsection*{2.7 Testes simples, sem fuzzing}
+
+\textbf{Parcialmente corrigido.} Cenários T1/T2/T3 implementados
+(\codelink{Makefile}{L50-L63}). Fuzzing ainda pendente.
+
+\section{P3 -- Sincronização Temporal}
+
+\begin{feedback}
+Design: Modelaram PTP em componente específico, mas utilizam na camada de
+aplicação. Modelaram o tempo para dessincronização estaticamente. Uma VM é
+mestre e sincroniza escravos de forma arbitrária. Usam o relógio do SO.
+Implementação: Limitado pelo design. Validação: Limitado pelo design.
+Apresentação: OK.
+\end{feedback}
+
+\subsection*{3.1 PTP na camada de aplicação}
+
+\textbf{Corrigido.} PTP movido para \texttt{Protocol::update()}:
+
+\begin{lstlisting}[caption={Interceptação PTP no Protocolo (\texttt{lib/protocol/protocol.h}, L195-207).}]
+if (hdr->dst_port == PTP_PORT) {
+    if (_is_master && _ptp_master)  _ptp_master->handle_frame(buf);
+    else if (!_is_master && _ptp_slave) _ptp_slave->handle_frame(buf);
+    else this->free(buf);
+    return;
+}
+\end{lstlisting}
+\noindent Implementação: \codelink{lib/protocol/protocol.h}{L195-L207}
+
+\subsection*{3.2 Dessincronização estática}
+
+\textbf{Corrigido.} Offset calculado dinamicamente a cada ciclo:
+
+\begin{lstlisting}[caption={Cálculo dinâmico do offset PTP (\texttt{lib/time/ptp\_slave.h}, L364-386).}]
+int64_t d_ms = static_cast<int64_t>(_t2) - static_cast<int64_t>(_t1);
+int64_t d_sm = static_cast<int64_t>(_t4) - static_cast<int64_t>(_t3);
+int64_t offset = (d_sm - d_ms) / 2;
+ClockManager::instance().adjust(offset);
+\end{lstlisting}
+\noindent Implementação: \codelink{lib/time/ptp_slave.h}{L364-L386}
+
+\subsection*{3.3 Mestre único}
+
+\textbf{Parcialmente corrigido.} Cada escravo mede seu próprio offset
+(\codelink{lib/time/ptp_slave.h}{L73-L82}), mas mestre ainda é fixo (VM1).
+
+\subsection*{3.4--3.5 Escravo inicia / Relógio do SO}
+
+\textbf{Corrigido.} Escravo inicia sincronização (\codelink{lib/time/ptp_slave.h}{L73-L82}).
+\texttt{ClockManager} usa \texttt{CLOCK\_REALTIME} com estado compartilhado via SHM
+(\codelink{lib/time/clock_manager.h}{L6-L9}).
+
+\section{P4 -- Sincronização Espacial}
+
+\begin{feedback}
+Design: Usaram \textit{uptime} do kernel. Não modelaram um módulo de kernel.
+Modelaram um segundo sistema de coordenadas, com ajustes lineares de posição.
+Implementação: Limitado pelo design. Validação: Testes ainda não representam
+o cenário proposto para a etapa. Apresentação: OK.
+\end{feedback}
+
+\subsection*{4.1 Uso do \textit{uptime} do kernel}
+
+\textbf{Corrigido.} Posição lida diretamente de \texttt{/proc/so2\_location}:
+
+\begin{lstlisting}[caption={Leitura de posição via módulo kernel (\texttt{app/spatial.h}, L46-57).}]
+static bool read(int32_t* x, int32_t* y) {
+    FILE* f = fopen("/proc/so2_location", "r");
+    if (!f) { *x=0; *y=0; return false; }
+    int r = fscanf(f, "x=%d y=%d", x, y);
+    fclose(f);
+    if (r < 2) { *x=0; *y=0; return false; }
+    return true;
+}
+\end{lstlisting}
+\noindent Implementação: \codelink{app/spatial.h}{L46-L57}
+
+\subsection*{4.2 Módulo de kernel}
+
+\textbf{Corrigido.} Módulo \texttt{so2\_location.c} com \texttt{proc\_create},
+\texttt{spinlock} e \texttt{timer\_list}:
+
+\begin{lstlisting}[language=C,caption={Módulo de kernel -- init e proc (\texttt{kernel/so2\_location.c}, L58-78).}]
+static int __init so2_init(void){
+    g_x=INIT_X[vm_id-1]; g_y=INIT_Y[vm_id-1]; g_is_rsu=(vm_id<=NUM_RSUS);
+    g_proc_entry=proc_create("so2_location",0444,NULL,&loc_ops);
+    if(!g_proc_entry) return -ENOMEM;
+    timer_setup(&g_timer,timer_cb,0); mod_timer(&g_timer,jiffies+HZ/2);
+    return 0;
+}
+static void __exit so2_exit(void){
+    timer_delete_sync(&g_timer); proc_remove(g_proc_entry);
+}
+module_init(so2_init); module_exit(so2_exit);
+\end{lstlisting}
+\noindent Implementação: \codelink{kernel/so2_location.c}{L58-L78}
+
+\subsection*{4.3 Sistema de coordenadas e movimentação aleatória}
+
+\textbf{Corrigido.} Quadrante calculado diretamente pelo sinal de $x$ e $y$
+(codificação binária \texttt{11}/\texttt{01}/\texttt{10}/\texttt{00}):
+
+\begin{lstlisting}[caption={Codificação binária de quadrante (\texttt{app/spatial.h}, L15-39).}]
+enum Quadrant { QD00, QD01, QD10, QD11 };
+
+static Quadrant quadrant_of(const Origin& self, const Origin& other) {
+    int32_t dx = other.x - self.x, dy = other.y - self.y;
+    if (dx >= 0 && dy >= 0) return QD11;
+    if (dx <  0 && dy >= 0) return QD01;
+    if (dx >= 0 && dy <  0) return QD10;
+    return QD00;
+}
+\end{lstlisting}
+\noindent Implementação: \codelink{app/spatial.h}{L15-L39}
+
+Movimentação exclusivamente aleatória via \texttt{get\_random\_u32()} no kernel:
+
+\begin{lstlisting}[language=C,caption={Movimentação aleatória no \texttt{timer\_cb} (\texttt{kernel/so2\_location.c}, L50-57).}]
+static void timer_cb(struct timer_list *t) {
+    if (!g_is_rsu) {
+        s32 dx=(s32)(get_random_u32()%(2*MAX_DELTA+1))-MAX_DELTA;
+        s32 dy=(s32)(get_random_u32()%(2*MAX_DELTA+1))-MAX_DELTA;
+        spin_lock(&loc_lock); g_x+=dx; g_y+=dy; spin_unlock(&loc_lock);
+    }
+    mod_timer(&g_timer, jiffies+HZ/2);
+}
+\end{lstlisting}
+\noindent Implementação: \codelink{kernel/so2_location.c}{L50-L57}
+
+\subsection*{4.4--4.5 Implementação e testes}
+
+\textbf{Corrigido.} Filtro de recepção por quadrante em
+\codelink{lib/network/nic_socket.h}{L155-L179}; cenário T3 valida
+\texttt{QuadrantTest} 4/4 e filtro de quadrante em 24 VMs.
+
+\section{P5 -- Mensagens Tipadas de Interesse e de Resposta}
+
+\begin{feedback}
+Design: Testes têm apenas as RSUs como produtoras de dados, ainda mais sendo
+a produção suas próprias localizações, o que não faz muito sentido -- mas a
+camada de \texttt{SmartData} modelada atende aos principais requisitos da
+etapa. Todavia, não trata casos de repetição e cancelamento de interesses
+provenientes da movimentação dos veículos. Implementação: Limitado pelo
+design. Validação: Testes relativamente simples e latência muito elevada
+(sumário T1: 24 VMs, módulo kernel OK 24/24, QuadrantTest 4/4 em 24/24, VMs
+com sync 20/24, VMs com pubsub 0/24, latência média 431713 us, mín/máx
+34195/1022298 us, [PASS] todos os critérios atendidos). Relatório: sem
+referências diretas ao código.
+\end{feedback}
+
+\subsection*{5.1 Apenas RSUs como produtoras de dados}
+
+\subsection*{5.2 Repetição de interesses devido à movimentação dos veículos}
+
+O \texttt{SmartData} passou a rastrear cada
+\texttt{CONSUMER} pelo seu endereço MAC em um
+\texttt{std::map<string,ConsumerState>} protegido por mutex. Ao receber um
+\texttt{InterestMsg}, o \texttt{PRODUCER} verifica se aquele MAC já está
+registrado com o mesmo período. Em caso afirmativo, apenas renova o
+\texttt{last\_seen} (TTL) sem criar nova \textit{thread}; caso contrário,
+registra o consumer ou atualiza o período e recalcula o período mínimo entre
+todos os consumers ativos:
+
+\begin{lstlisting}[caption={Deduplicação de Interest por MAC e renovação de TTL (\texttt{app/smart\_data.h}, L233--262).}]
+auto it = _consumers.find(key);
+bool is_new = (it == _consumers.end());
+
+// Dedup: mesmo consumer, mesmo periodo, visto recentemente
+if (!is_new && it->second.period_us == period) {
+    it->second.last_seen = std::chrono::steady_clock::now();
+    printf("[SmartData PRODUCER VM%d] Interest DUPLICADO de VM%d"
+           " (period=%llu us) - apenas renova TTL\n",
+           _vm_id(), (int)src_mac.bytes[4],
+           (unsigned long long)period);
+    fflush(stdout);
+    continue;
+}
+
+_consumers[key] = { period, std::chrono::steady_clock::now() };
+
+// Recalcula periodo minimo entre todos os consumers
+uint64_t min_period = period;
+for (auto& [k, s] : _consumers)
+    if (s.period_us < min_period) min_period = s.period_us;
+_active_period_us.store(min_period);
+\end{lstlisting}
+\noindent Implementação: \codelink{app/smart_data.h}{L233-L262}
+
+\subsection*{5.3 Cancelamento de interesses devido à movimentação dos veículos}
+
+Implementou-se um mecanismo duplo de cancelamento, definindo \texttt{CancelMsg} como alias
+de \texttt{InterestMsg} com \texttt{period=0}, reutilizando a mesma estrutura de 12
+bytes sem alterar o protocolo de rede. O \texttt{CONSUMER} envia
+\texttt{CancelMsg} em \textit{broadcast} no \texttt{stop()}, antes de
+encerrar:
+
+\begin{lstlisting}[caption={CONSUMER envia CancelMsg ao encerrar (\texttt{app/smart\_data.h}, L89--97).}]
+void stop() {
+    // CONSUMER avisa os PRODUCERs antes de encerrar
+    if (_role == Role::CONSUMER && _running)
+        _send_cancel();   // period=0 sinaliza cancelamento
+    _running = false;
+    _active_period_us = 0;
+    if (_listen_thread.joinable())   _listen_thread.join();
+    if (_response_thread.joinable()) _response_thread.join();
+}
+\end{lstlisting}
+\noindent Implementação: \codelink{app/smart_data.h}{L89-L97}
+
+Ao receber uma mensagem com \texttt{period==0}, o \texttt{PRODUCER} remove o
+consumer do mapa e recalcula o período mínimo. Se o mapa esvaziar,
+\texttt{\_active\_period\_us} vai a zero e \texttt{\_response\_loop} para
+naturalmente:
+
+\begin{lstlisting}[caption={PRODUCER remove consumer ao receber Cancel (\texttt{app/smart\_data.h}, L213--227).}]
+if (period == 0) {
+    std::lock_guard<std::mutex> lk(_consumers_mu);
+    if (_consumers.erase(key)) {
+        printf("[SmartData PRODUCER VM%d] Cancel de VM%d"
+               " - removido (consumers restantes: %zu)\n",
+               _vm_id(), (int)src_mac.bytes[4], _consumers.size());
+        uint64_t min_p = 0;
+        for (auto& [k, s] : _consumers)
+            if (!min_p || s.period_us < min_p) min_p = s.period_us;
+        _active_period_us.store(min_p);
+    }
+    fflush(stdout);
+    continue;
+}
+\end{lstlisting}
+
+\noindent Implementação: \codelink{app/smart_data.h}{L213-L227}
+
+Além disso, é realizado um TTL passivo (fallback).Para cobrir o caso em que o veículo
+muda de quadrante e o \texttt{NIC\_Socket} filtra tanto o \texttt{Cancel}
+quanto os Interests futuros, o \texttt{\_response\_loop} verifica, a cada
+ciclo após o \textit{sleep}, se algum consumer não renovou o
+\texttt{Interest} em $3\times$ o seu per\'iodo; consumers expirados s\~ao
+removidos do mapa:
+
+\begin{lstlisting}[caption={Expiração por TTL no \texttt{\_response\_loop} (\texttt{app/smart\_data.h}).}]
+// Expiracao por TTL (fallback para quando Cancel nao chega)
+// Remove consumers que nao renovaram Interest em 3x o periodo.
+{
+    std::lock_guard<std::mutex> lk(_consumers_mu);
+    auto now = std::chrono::steady_clock::now();
+    for (auto it = _consumers.begin(); it != _consumers.end(); ) {
+        auto ttl = std::chrono::microseconds(it->second.period_us * 3);
+        if (now - it->second.last_seen > ttl) {
+            printf("[SmartData PRODUCER VM%d] TTL expirado: %s removido\n",
+                   _vm_id(), it->first.c_str());
+            fflush(stdout);
+            it = _consumers.erase(it);
+        } else { ++it; }
+    }
+    // Recalcula periodo minimo; 0 se vazio -> para _response_loop
+    uint64_t min_p = 0;
+    for (auto& [k, s] : _consumers)
+        if (!min_p || s.period_us < min_p) min_p = s.period_us;
+    _active_period_us.store(min_p);
+}
+\end{lstlisting}
+\noindent Implementação: \codelink{app/smart_data.h}{L294-L318}
+
+
+\subsection*{5.4 Validação: testes simples e latência elevada}
+
+\subsection*{5.6 Relatório sem referências diretas ao código}
+
+\textbf{Corrigido.} O relatório da Etapa 5 foi redigido em prosa, sem
+\textit{links} ou trechos de código -- formato distinto deste documento de
+reavaliação, que por definição faz a ligação direta entre especificação e
+código conforme solicitado.
+
+\end{document}

@@ -729,75 +729,119 @@ while (running) {
 \noindent Implementação: \codelink{app/rcu.h/#L99-L116}{}
 
 
-\subsection*{5.2 SmartData atende aos requisitos principais}
 
-\textbf{Corrigido.} A classe \texttt{SmartData} implementa os papéis
-\texttt{PRODUCER}/\texttt{CONSUMER}, com \texttt{InterestMsg} enviado em
-\textit{broadcast} pelo consumidor e \texttt{ResponseMsg} enviado
-periodicamente pelo produtor, conforme os códigos TEDS (IEEE 1451):
+\subsection*{5.2 Repetição de interesses devido à movimentação dos veículos}
+O \texttt{SmartData} passou a rastrear cada
+\texttt{CONSUMER} pelo seu endereço MAC em um
+\texttt{std::map<string,ConsumerState>} protegido por mutex. Ao receber um
+\texttt{InterestMsg}, o \texttt{PRODUCER} verifica se aquele MAC já está
+registrado com o mesmo período. Em caso afirmativo, apenas renova o
+\texttt{last\_seen} (TTL) sem criar nova \textit{thread}; caso contrário,
+registra o consumer ou atualiza o período e recalcula o período mínimo entre
+todos os consumers ativos:
 
-\begin{lstlisting}[caption={Códigos TEDS por categoria de dado (\texttt{app/pubsub.h}, L13-17).}]
-enum class TEDSType : uint32_t {
-    POSITION = 0x00010001,  // (x, y) em metros - int32_t x2
-    QUADRANT = 0x00010002,  // quadrante binario - char[4] ("11","01","10","00")
-    VELOCITY = 0x00020001,  // velocidade estimada - float metros/s
-};
+\begin{lstlisting}[caption={Deduplicação de Interest por MAC e renovação de TTL (\texttt{app/smart\_data.h}, L233--262).}]
+auto it = _consumers.find(key);
+bool is_new = (it == _consumers.end());
+
+// Dedup: mesmo consumer, mesmo periodo, visto recentemente
+if (!is_new && it->second.period_us == period) {
+    it->second.last_seen = std::chrono::steady_clock::now();
+    printf("[SmartData PRODUCER VM%d] Interest DUPLICADO de VM%d"
+           " (period=%llu us) - apenas renova TTL\n",
+           _vm_id(), (int)src_mac.bytes[4],
+           (unsigned long long)period);
+    fflush(stdout);
+    continue;
+}
+
+_consumers[key] = { period, std::chrono::steady_clock::now() };
+
+// Recalcula periodo minimo entre todos os consumers
+uint64_t min_period = period;
+for (auto& [k, s] : _consumers)
+    if (s.period_us < min_period) min_period = s.period_us;
+_active_period_us.store(min_period);
 \end{lstlisting}
-\noindent Implementação: \codelink{app/pubsub.h\#L13-L17}{}
+\noindent Implementação: \codelink{app/smart_data.h}{L233-L262}
 
-\begin{lstlisting}[caption={Estruturas \texttt{InterestMsg}/\texttt{ResponseMsg} = \{origin, timestamp, type, period/value\} (\texttt{app/pubsub.h}, L25-48).}]
-// I = {origin, timestamp, type, period}
-struct InterestMsg {
-    uint32_t type;    // TEDSType
-    uint64_t period;  // us entre respostas
-} __attribute__((packed)); // 12 bytes
+\subsection*{5.3 Cancelamento de interesses devido à movimentação dos veículos}
 
-// R = {origin, timestamp, type, value}
-struct ResponseMsg {
-    uint32_t type;      // TEDSType
-    uint8_t  value[16]; // payload (tamanho fixo)
-} __attribute__((packed)); // 20 bytes
+Implementou-se um mecanismo duplo de cancelamento, definindo \texttt{CancelMsg} como alias
+de \texttt{InterestMsg} com \texttt{period=0}, reutilizando a mesma estrutura de 12
+bytes sem alterar o protocolo de rede. O \texttt{CONSUMER} envia
+\texttt{CancelMsg} em \textit{broadcast} no \texttt{stop()}, antes de
+encerrar:
+
+\begin{lstlisting}[caption={CONSUMER envia CancelMsg ao encerrar (\texttt{app/smart\_data.h}, L89--97).}]
+void stop() {
+    // CONSUMER avisa os PRODUCERs antes de encerrar
+    if (_role == Role::CONSUMER && _running)
+        _send_cancel();   // period=0 sinaliza cancelamento
+    _running = false;
+    _active_period_us = 0;
+    if (_listen_thread.joinable())   _listen_thread.join();
+    if (_response_thread.joinable()) _response_thread.join();
+}
 \end{lstlisting}
-\noindent Implementação: \codelink{app/pubsub.h}{\#L25-L48}
+\noindent Implementação: \codelink{app/smart_data.h}{L89-L97}
 
-\paragraph{Correção arquitetural -- bus compartilhado de recepção.}
-Na implementação anterior, cada instância de \texttt{SmartData} iniciava sua
-própria \texttt{\_listen\_thread} chamando \texttt{\_comm.receive()}
-concorrentemente com as demais instâncias do mesmo processo. Como a fila do
-socket é FIFO, apenas uma thread obtinha cada pacote; as outras
-descartavam-no por tipo incorreto, causando perda de até 2/3 dos pacotes em
-VMs com três instâncias simultâneas (VELOCITY, POSITION, QUADRANT). A
-correção substituiu os $N$ threads individuais por um único thread estático de
-recepção por Communicator, que despacha cada pacote ao handler correto pelo
-campo \texttt{TEDSType} (\codelink{app/smart\_data.h\#L124-L161}{}).
+Ao receber uma mensagem com \texttt{period==0}, o \texttt{PRODUCER} remove o
+consumer do mapa e recalcula o período mínimo. Se o mapa esvaziar,
+\texttt{\_active\_period\_us} vai a zero e \texttt{\_response\_loop} para
+naturalmente:
 
-\subsection*{5.3 Repetição de interesses devido à movimentação dos veículos}
+\begin{lstlisting}[caption={PRODUCER remove consumer ao receber Cancel (\texttt{app/smart\_data.h}, L213--227).}]
+if (period == 0) {
+    std::lock_guard<std::mutex> lk(_consumers_mu);
+    if (_consumers.erase(key)) {
+        printf("[SmartData PRODUCER VM%d] Cancel de VM%d"
+               " - removido (consumers restantes: %zu)\n",
+               _vm_id(), (int)src_mac.bytes[4], _consumers.size());
+        uint64_t min_p = 0;
+        for (auto& [k, s] : _consumers)
+            if (!min_p || s.period_us < min_p) min_p = s.period_us;
+        _active_period_us.store(min_p);
+    }
+    fflush(stdout);
+    continue;
+}
+\end{lstlisting}
 
-\textbf{Corrigido.} A deduplicação opera em dois níveis complementares.
-No lado \texttt{CONSUMER}, o \texttt{\_resend\_loop} reenvia o
-\texttt{InterestMsg} a cada $\text{period} \times 2$ para renovar o TTL no
-PRODUCER (\codelink{app/smart\_data.h\#L235-L248}{}).
-No lado \texttt{PRODUCER}, ao receber um Interest do mesmo MAC com o mesmo
-período, o método \texttt{\_handle()} apenas atualiza o \texttt{last\_seen}
-sem criar nova \texttt{\_response\_thread}
-(\codelink{app/smart\_data.h\#L278-L290}{}).
-O TTL de $3 \times \text{period}$ expira consumidores que não renovam
-(e.g.\ veículo mudou de quadrante e o Interest passa a ser filtrado pela NIC).
+\noindent Implementação: \codelink{app/smart_data.h}{L213-L227}
 
-\subsection*{5.4 Cancelamento de interesses devido à movimentação dos veículos}
+Além disso, é realizado um TTL passivo (fallback).Para cobrir o caso em que o veículo
+muda de quadrante e o \texttt{NIC\_Socket} filtra tanto o \texttt{Cancel}
+quanto os Interests futuros, o \texttt{\_response\_loop} verifica, a cada
+ciclo após o \textit{sleep}, se algum consumer não renovou o
+\texttt{Interest} em $3\times$ o seu per\'iodo; consumers expirados s\~ao
+removidos do mapa:
 
-\textbf{Corrigido.} O \texttt{CONSUMER} envia um \texttt{CancelMsg} ---
-um \texttt{InterestMsg} com \texttt{period=0} --- ao chamar \texttt{stop()}
-(\codelink{app/smart\_data.h\#L196-L213}{}).
-No PRODUCER, \texttt{\_handle()} detecta \texttt{period==0} e remove o
-entry do mapa de consumers, encerrando a \texttt{\_response\_thread} quando
-o mapa fica vazio (\codelink{app/smart\_data.h\#L259-L272}{}).
+\begin{lstlisting}[caption={Expiração por TTL no \texttt{\_response\_loop} (\texttt{app/smart\_data.h}).}]
+// Expiracao por TTL (fallback para quando Cancel nao chega)
+// Remove consumers que nao renovaram Interest em 3x o periodo.
+{
+    std::lock_guard<std::mutex> lk(_consumers_mu);
+    auto now = std::chrono::steady_clock::now();
+    for (auto it = _consumers.begin(); it != _consumers.end(); ) {
+        auto ttl = std::chrono::microseconds(it->second.period_us * 3);
+        if (now - it->second.last_seen > ttl) {
+            printf("[SmartData PRODUCER VM%d] TTL expirado: %s removido\n",
+                   _vm_id(), it->first.c_str());
+            fflush(stdout);
+            it = _consumers.erase(it);
+        } else { ++it; }
+    }
+    // Recalcula periodo minimo; 0 se vazio -> para _response_loop
+    uint64_t min_p = 0;
+    for (auto& [k, s] : _consumers)
+        if (!min_p || s.period_us < min_p) min_p = s.period_us;
+    _active_period_us.store(min_p);
+}
+\end{lstlisting}
+\noindent Implementação: \codelink{app/smart_data.h}{L294-L318}
 
-\subsection*{5.5 Implementação limitada pelo design}
-
-\textbf{Corrigido} -- as correções de 5.1, 5.3 e 5.4 foram implementadas.
-
-\subsection*{5.6 Validação: testes simples}
+\subsection*{5.4 Validação: testes simples}
 
 \textbf{Corrigido.} A suite foi expandida de três cenários para seis e os
 problemas de duração foram corrigidos.
@@ -853,16 +897,5 @@ quadrantes distintos (11, 01, 10, 00); VM5--8 são veículos todos em
 quad=11. Verifica que VM2--4 recebem apenas \texttt{DESCARTADO} e que VM5--8
 recebem POSITION exclusivamente de VM1. Critério idêntico ao T4
 ($\geq4/4$ VELOCITY, $\geq4/4$ POSITION).
-
-\subsection*{5.7 Validação: latência elevada}
-
-\textbf{Pendente.} A latência média de 431713 us (máx.
-1022298 us) reportada no T1 reflete o cenário de \textit{latency}/cobertura,
-não o de \textit{pubsub}; ainda assim, esse valor é elevado e deve ser
-investigado (possíveis causas: contenção no filtro de quadrante de \S4.5
-descartando e reenviando mensagens, ou volume de 24 VMs em
-\textit{broadcast} saturando o \textit{link} virtual). Os 4/24 VMs sem
-sincronismo PTP (\S3.3) também são candidatos a explicar parte da variância
-de latência.
 
 \end{document}
